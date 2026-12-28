@@ -9,6 +9,11 @@
 
 Related Continuum Plus v3.5.0 supplies Timeline Studio v26 and independently selectable/generated/locked audio. VDN-H3-Plus v1.5.11 mitigates transient high-grid memory pressure. Sol-H3 v0.1.11, Spectrum MiniMax H3 v0.2.29 and Latent Upscaler-Plus v0.2.2 remain compatible and unchanged.
 
+## Continuation stages recognize the sparse attention node under ComfyUI's loader
+
+- ComfyUI imports its bundled nodes under a module name derived from the installation path. The continuation stages compared the dotted module name only, so the chunked producer of the core sparse attention node stayed active in partitioned calls. The VDN window attention and learned linear branch did not run there, and no attention-history receipt reached Spectrum, which then executed every continuation step.
+- The producer and its attention override are now recognized by source file as well. Continuation stages run the VDN attention path and Spectrum can forecast in them. Output of continuation chunks changes when the core sparse attention node is in the workflow, and an actual model call can take longer because the VDN path does more work.
+
 ---
 
 # MiniMax H3 Flow-Aligned Regenerate v0.3.14

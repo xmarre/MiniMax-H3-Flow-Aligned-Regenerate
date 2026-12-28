@@ -20,6 +20,7 @@ from .geometry import resize_spatial_5d_h3_patch_lattice
 from .partitioned_attention import (
     PARTITIONED_ATTENTION_PROVIDER_KEY,
     call_partitioned_attention,
+    is_core_sparse_callable,
     partitioned_block_extra,
     sol_attention_selected,
 )
@@ -107,11 +108,7 @@ def _preprocess_chain(previous, *, native_attention=False, seen=None):
             raise RuntimeError("partitioned attention inherited malformed preprocessing metadata")
         transform, provider = entry
         transforms.append(transform)
-    if (
-        native_attention
-        and getattr(provider, "__module__", None) == "comfy_extras.nodes_sparse_attention"
-        and getattr(provider, "__qualname__", None) == "make_attention_override.<locals>.override"
-    ):
+    if native_attention and is_core_sparse_callable(provider, "make_attention_override.<locals>.override"):
         if id(provider) in seen:
             raise RuntimeError("partitioned attention inherited a cyclic Core BSA chain")
         seen.add(id(provider))
