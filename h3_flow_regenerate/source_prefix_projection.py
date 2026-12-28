@@ -18,6 +18,7 @@ SOURCE_PREFIX_PROJECTION_OPTIONS = (
     "vae_rgb_roundtrip",
     "native_source_carry",
     "native_source_carry_target_band",
+    "native_source_carry_refinement",
 )
 SOURCE_PREFIX_ROUNDTRIP_POLICY = "native_vae_rgb_roundtrip_v1"
 
@@ -54,9 +55,12 @@ def configure_source_prefix_projection(model, mode, vae, spatial_stage_control):
     else:
         if spatial_stage_control not in PARTITIONED_SPATIAL_STAGE_UNIFORM_SOURCES:
             raise ValueError(f"{mode} requires a progressive_uniform_source spatial stage")
-        if mode in ("native_source_carry", "native_source_carry_target_band"):
+        if mode in ("native_source_carry", "native_source_carry_target_band", "native_source_carry_refinement"):
             options.pop(SOURCE_PREFIX_PROJECTION_KEY, None)
-            options[SOURCE_PREFIX_CARRY_KEY] = SourcePrefixCarry(target_band=mode == "native_source_carry_target_band")
+            options[SOURCE_PREFIX_CARRY_KEY] = SourcePrefixCarry(
+                target_band=mode == "native_source_carry_target_band",
+                refinement=mode == "native_source_carry_refinement",
+            )
             model.model_options = options
             return
         if vae is None:

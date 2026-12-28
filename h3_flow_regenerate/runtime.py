@@ -1712,6 +1712,9 @@ def _run_progressive(
             transfer_mode=config.transfer_mode,
             learned_upscaler=getattr(config, "learned_upscaler", None),
             transfer_metrics=transfer_metrics,
+            observe_learned=source_carry.stage_provider
+            if source_carry is not None and source_carry.refinement
+            else None,
         )
         if mixed_plan is not None:
             target_video, target_audio = unpack_streams(target_raw, target_shapes)

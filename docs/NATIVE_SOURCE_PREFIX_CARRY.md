@@ -323,3 +323,23 @@ this replay on the captured native-source continuation. It measures source-stage
 expansion and darkening, transfer detail loss, decoder effects of prefix
 restoration, and substantial subsequent detail recovery. It does not qualify a
 final seam correction or justify promoting geometric/tone extrapolation.
+
+## Experimental refinement carry
+
+Select `native_source_carry_refinement` on Native Source Continuation before
+generating the first chunk. The default remains `native_source_carry_target_band`.
+
+Let C be the source clean prediction, U the learned upscaler output before
+re-noising, Y the returned target in model coordinates, and D the antialiased
+bicubic resize to the source grid. The context for newly generated rows is
+C + D(Y − U). A spatially constant change transfers at unit gain. When high
+refinement changes nothing, the context remains C even if D(U) differs from C.
+Rows inherited from an earlier chunk do not receive a second correction.
+
+The transaction temporarily owns one extra CPU float32 target video plus
+resize workspace. It publishes only the updated CPU source and the usual
+suffix hashes. No extra denoiser, upscaler or VAE call runs. Exact target and
+audio protection stay in effect. The next chunk can change throughout because
+its low stage attends to different context. Large pose changes can leave
+conflicting fine detail, and motion or audio quality can regress. Compare
+against target-band carry with fixed inputs and inspect the entire continuation.

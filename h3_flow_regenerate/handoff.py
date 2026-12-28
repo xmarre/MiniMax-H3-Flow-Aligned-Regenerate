@@ -542,6 +542,7 @@ def build_handoff_state(
     transfer_mode: str = "bicubic",
     learned_upscaler: Any | None = None,
     transfer_metrics: dict[str, Any] | None = None,
+    observe_learned: Callable[[torch.Tensor], None] | None = None,
     clean_video_postprocess: Callable[[torch.Tensor], CleanVideoPostprocessResult] | None = None,
     noise_mode: str = H3_HANDOFF_NOISE_INDEPENDENT,
     initial_source_noise: torch.Tensor | None = None,
@@ -681,6 +682,8 @@ def build_handoff_state(
             raise TypeError("H3 latent-upscaler provider returned a non-floating tensor")
         if not bool(torch.isfinite(learned_x0).all().item()):
             raise RuntimeError("H3 latent-upscaler provider returned NaN or Inf values")
+        if observe_learned is not None:
+            observe_learned(learned_x0)
         if clean_video_postprocess is None:
             clean_operand = learned_x0
             postprocess_metadata: dict[str, Any] = {
