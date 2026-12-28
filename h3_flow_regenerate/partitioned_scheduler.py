@@ -3977,7 +3977,7 @@ def run_partitioned_progressive(
             stage_plan.prefix, int(source_h), int(source_w)
         )
         projected_prefix_source = projected_prefix_source.to(low_video)
-        prefix_projection_policy = SOURCE_PREFIX_CARRY_POLICY
+        prefix_projection_policy = prefix_projection_receipt["policy"]
         if source_carry.target_band:
             projected_prefix_source, band_receipt = reconcile_target_band(
                 projected_prefix_source, generic_prefix_source
@@ -5224,6 +5224,9 @@ def run_partitioned_progressive(
             transfer_mode="learned_3d",
             learned_upscaler=effective_upscaler,
             transfer_metrics=transfer_metrics,
+            observe_learned=source_carry.stage_provider
+            if source_carry is not None and source_carry.refinement
+            else None,
             clean_video_postprocess=clean_video_postprocess,
             noise_mode=handoff_noise_mode,
             initial_source_noise=source_video_noise if handoff_noise_mode in H3_HANDOFF_DRIFT_NOISE_MODES else None,

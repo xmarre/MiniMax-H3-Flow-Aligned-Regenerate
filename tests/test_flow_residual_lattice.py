@@ -241,8 +241,9 @@ def sample_er_sde():
         (True, "shadow", sample_res_multistep, {}, H3_HANDOFF_NOISE_INDEPENDENT),
     ],
 )
+@pytest.mark.parametrize("refinement", [None, False, True], ids=["no-carry", "carry", "refinement"])
 def test_actual_scheduler_routing_passes_original_noise_and_model_scale(
-    enabled, source, sampler_function, extra_options, expected_mode
+    enabled, source, sampler_function, extra_options, expected_mode, refinement
 ):
     # Execute the production selection, provenance and handoff call directly.
     # This checks routing without pretending to rerun the full H3 sampler.
@@ -291,8 +292,11 @@ def test_actual_scheduler_routing_passes_original_noise_and_model_scale(
         calls.append(kwargs)
         return build_handoff_state(**kwargs)
 
+    observed = []
+    observer = observed.append
     env = dict(vars(scheduler))
     env.update(
+        source_carry=None if refinement is None else SimpleNamespace(refinement=refinement, stage_provider=observer),
         uniform_source=False,
         config=SimpleNamespace(frame_gauge_repair=enabled, seed_offset=7),
         av_handoff_source=scheduler.PARTITIONED_AV_HANDOFF_SOURCE_MAIN if source == "main" else "shadow",
@@ -318,6 +322,8 @@ def test_actual_scheduler_routing_passes_original_noise_and_model_scale(
     program = ast.fix_missing_locations(ast.Module(body=[contract, assignment, provenance, handoff], type_ignores=[]))
     exec(compile(program, scheduler.__file__, "exec"), env)
     assert len(calls) == 1
+    assert calls[0]["observe_learned"] is (observer if refinement else None)
+    assert [tuple(x.shape) for x in observed] == ([(1, 24, 3, 8, 10)] if refinement else [])
     assert calls[0]["noise_mode"] == expected_mode
     assert calls[0]["initial_source_noise"] is (noise if expected_mode == H3_HANDOFF_NOISE_DENSE_DRIFT else None)
     assert calls[0]["model_noise_scale"] == (1.7 if expected_mode == H3_HANDOFF_NOISE_DENSE_DRIFT else 1.0)

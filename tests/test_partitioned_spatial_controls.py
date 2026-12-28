@@ -89,6 +89,7 @@ def test_new_controls_are_appended_after_every_historical_widget():
         "vae_rgb_roundtrip",
         "native_source_carry",
         "native_source_carry_target_band",
+        "native_source_carry_refinement",
     ]
     assert production["source_prefix_projection"][1]["default"] == "latent_bicubic"
     assert H3PartitionedExactPrefixDiagnosticHandoff.INPUT_TYPES()["optional"]["video_vae"] == ("VAE",)
