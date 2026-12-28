@@ -116,6 +116,52 @@ def test_core_bsa_producer_cannot_bypass_partitioned_override():
     assert adapted["keep"] is extra["keep"]
 
 
+def _load_like_comfyui(monkeypatch):
+    """Load the sparse attention node the way ComfyUI's node loader does."""
+    import importlib.util
+    import sys
+
+    pytest.importorskip("comfy_extras.nodes_sparse_attention")
+    path = sys.modules["comfy_extras.nodes_sparse_attention"].__file__
+    name = path.removesuffix(".py").replace(".", "_x_")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    assert module.make_h3_block_patch.__module__ != "comfy_extras.nodes_sparse_attention"
+    return module
+
+
+def test_node_loader_module_name_keeps_core_bsa_recognized(monkeypatch):
+    from types import SimpleNamespace
+
+    from h3_flow_regenerate.partitioned_transformer import _preprocess_chain
+
+    bsa = _load_like_comfyui(monkeypatch)
+    monkeypatch.setattr(bsa, "h3_eligible", lambda *_a, **_kw: True)
+    seen = []
+    patch = SimpleNamespace(vsa=False)
+    args = {"img": object(), "rope_freqs": None, "transformer_options": {}}
+    extra = {"original_block": lambda value: seen.append(value) or {"img": value["img"]}}
+    block_patch = bsa.make_h3_block_patch(SimpleNamespace(attn=object()), 0, patch)
+    block_patch(args, extra)
+    assert "attention" in seen.pop()
+    block_patch(args, partitioned_block_extra(extra))
+    assert "attention" not in seen.pop()
+
+    def preprocess(q, k, v, heads, **_kwargs):
+        return q, k, v
+
+    def transform(original, q, k, v, heads, **kwargs):
+        return original(q, k, v, heads, **kwargs)
+
+    transform.attention_preprocess_v1 = (preprocess, None)
+    override = bsa.make_attention_override(patch, transform)
+    transforms, terminal = _preprocess_chain(override, native_attention=True)
+    assert transforms == (preprocess,)
+    assert terminal is not override
+
+
 def test_other_block_attention_replacements_are_preserved():
     def attention(*_a, **_kw):
         return None

@@ -8,7 +8,10 @@ VDN supplies already-preprocessed, already-gathered tensors to the same call.
 from __future__ import annotations
 
 import math
+import types
+from pathlib import PurePath
 
+CORE_SPARSE_MODULE = "comfy_extras.nodes_sparse_attention"
 PARTITIONED_ATTENTION_PROVIDER_KEY = "vdn_partitioned_attention_provider_v1"
 SOL_RUNTIME_KEY = "sol_h3_runtime_v1"
 # Spectrum's generic numerical-attention history contract.
@@ -196,6 +199,24 @@ def call_partitioned_attention(q, k, v, *, terminal, metrics, **kwargs):
     return result
 
 
+def is_core_sparse_callable(function, qualname) -> bool:
+    """Recognize a closure of ComfyUI's sparse attention node by its source file.
+
+    ComfyUI imports ``comfy_extras/nodes_*.py`` under a module name derived from
+    the installation path, so ``__module__`` is the dotted name only when another
+    module imports the file directly.
+    """
+    if getattr(function, "__qualname__", None) != qualname:
+        return False
+    if getattr(function, "__module__", None) == CORE_SPARSE_MODULE:
+        return True
+    code = getattr(function, "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return False
+    source = PurePath(code.co_filename.replace("\\", "/"))
+    return source.parts[-2:] == ("comfy_extras", "nodes_sparse_attention.py")
+
+
 def partitioned_block_extra(extra):
     """Keep Core BSA's block producer from bypassing partitioned attention.
 
@@ -207,12 +228,7 @@ def partitioned_block_extra(extra):
     original = extra["original_block"]
 
     def call(args):
-        attention = args.get("attention")
-        if getattr(
-            attention, "__module__", None
-        ) == "comfy_extras.nodes_sparse_attention" and "make_h3_block_patch.<locals>.attention" in getattr(
-            attention, "__qualname__", ""
-        ):
+        if is_core_sparse_callable(args.get("attention"), "make_h3_block_patch.<locals>.attention"):
             args = dict(args)
             args.pop("attention")
         return original(args)
