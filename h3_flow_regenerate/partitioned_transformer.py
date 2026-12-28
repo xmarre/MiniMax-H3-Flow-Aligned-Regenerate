@@ -19,6 +19,7 @@ import torch
 from .geometry import resize_spatial_5d_h3_patch_lattice
 from .partitioned_attention import (
     PARTITIONED_ATTENTION_PROVIDER_KEY,
+    EqualGridSparseProducer,
     call_partitioned_attention,
     is_core_sparse_callable,
     partitioned_block_extra,
@@ -127,6 +128,25 @@ def _preprocess_chain(previous, *, native_attention=False, seen=None):
             provider._h3_flow_native_provider_identity = (_provider_name(original), id(original))
             transforms.extend(inner_transforms)
     return tuple(transforms), provider
+
+
+def _equal_grid_producer_allowed(runtime, plan) -> bool:
+    """Whether a full-sequence backend computes this stage without a partition mask.
+
+    Both domains use one grid, so the key measure is one and the packed sequence is
+    Core's own. A diagnostic that selects a VDN route, a dense head or an extra
+    context needs the partitioned provider.
+    """
+    return (
+        (plan.source_grid_h, plan.source_grid_w) == (plan.target_grid_h, plan.target_grid_w)
+        and float(plan.prefix_log_key_measure) == 0.0
+        and runtime.target_band is None
+        and runtime.exact_prefix_visual_context is None
+        and runtime.softmax_diagnostic == PARTITIONED_SOFTMAX_DIAGNOSTIC_NORMAL
+        and runtime.vdn_linear_diagnostic == "normal"
+        and runtime.vdn_temporal_carrier_policy == PARTITIONED_VDN_TEMPORAL_CARRIER_NATIVE
+        and runtime.boundary_witness is None
+    )
 
 
 def _call_provider(provider, original, q, k, v, heads, mask, kw):
@@ -1275,6 +1295,8 @@ def partitioned_diffusion_wrapper(
         metrics,
         native_attention=not sol_attention_selected(options),
     )
+    if runtime.sparse_producer is None and _equal_grid_producer_allowed(runtime, partition_plan):
+        runtime.sparse_producer = EqualGridSparseProducer()
     patches = dict(local.get("patches_replace") or {})
     blocks = dict(patches.get("dit") or {})
     patches["dit"] = blocks
@@ -1437,7 +1459,11 @@ def partitioned_diffusion_wrapper(
                 runtime=runtime,
                 block_index=layer,
             )
-            block_extra = extra if sol_attention_selected(options) else partitioned_block_extra(extra)
+            block_extra = (
+                extra
+                if sol_attention_selected(options)
+                else partitioned_block_extra(extra, producer=runtime.sparse_producer, block=layer)
+            )
             output = previous(forwarded, block_extra) if previous else block_extra["original_block"](forwarded)
             result = output["img"]
             if result.shape != img.shape:

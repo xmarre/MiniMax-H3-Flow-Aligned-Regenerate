@@ -12,7 +12,12 @@ Related Continuum Plus v3.5.0 supplies Timeline Studio v26 and independently sel
 ## Continuation stages recognize the sparse attention node under ComfyUI's loader
 
 - ComfyUI imports its bundled nodes under a module name derived from the installation path. The continuation stages compared the dotted module name only, so the chunked producer of the core sparse attention node stayed active in partitioned calls. The VDN window attention and learned linear branch did not run there, and no attention-history receipt reached Spectrum, which then executed every continuation step.
-- The producer and its attention override are now recognized by source file as well. Continuation stages run the VDN attention path and Spectrum can forecast in them. Output of continuation chunks changes when the core sparse attention node is in the workflow, and an actual model call can take longer because the VDN path does more work.
+- The producer and its attention override are now recognized by source file as well. Stages that need the partition mask run the VDN attention path and Spectrum can forecast in them. Their output changes when the core sparse attention node is in the workflow.
+
+## Equal-grid continuation stages keep the sparse attention producer
+
+- A continuation stage whose protected prefix and generated suffix use one grid needs no partition mask. With the core sparse attention node selected, such a stage now keeps that node's chunked producer, as a first chunk does. The VDN window attention and learned linear branch do not run in these calls. Mixed-grid stages, target-band stages and VDN diagnostics always use the VDN attention path.
+- The stage reports the producer route of every block to Spectrum: patch, block, row count and whether calibration statistics exist. With **continuation_forecasting** on the Native Source Continuation node, Spectrum can therefore skip steps: `off` (default) runs every step as before, `low_and_probe` allows skipping before the high refinement, `all_stages` everywhere. The first call of a stage and the change from cold to calibrated statistics are always actual calls. A stage that mixes sparse and dense blocks stays actual-only.
 
 ---
 

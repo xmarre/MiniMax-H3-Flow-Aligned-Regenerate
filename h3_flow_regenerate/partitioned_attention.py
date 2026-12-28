@@ -19,6 +19,14 @@ ATTENTION_BACKEND_HISTORY_KEY = "attention_backend_history_v1"
 ATTENTION_BACKEND_RECEIPTS_KEY = "attention_backend_receipts_v1"
 PARTITIONED_NATIVE_HISTORY_NAME = "h3_flow_partitioned_native_attention"
 PARTITIONED_NATIVE_HISTORY_POLICY = "h3_flow_partitioned_native_attention_history_v1"
+EQUAL_GRID_PRODUCER_RECEIPT = "h3_flow_equal_grid_sparse_producer_v1"
+CONTINUATION_FORECASTING_KEY = "h3_flow_continuation_forecasting_v1"
+# sampler stages of a continuation chunk that may be forecast while the sparse producer runs in them
+CONTINUATION_FORECASTING_STAGES = {
+    "off": (),
+    "low_and_probe": ("low", "probe"),
+    "all_stages": ("low", "probe", "high"),
+}
 
 
 def sol_attention_selected(options) -> bool:
@@ -102,10 +110,11 @@ def native_partitioned_attention(
 class PartitionedNativeHistoryPolicy:
     """Spectrum history identity for one non-Sol partitioned sampler stage.
 
-    Every attention subcall of the stage goes through Flow's partitioned provider:
-    the outer attention override is bypassed and Core BSA's block producer is
-    removed, so the selected backend only sees stateless dense or sparse calls.
-    The numerical route is therefore fixed by the stage geometry and diagnostics.
+    Attention subcalls go through Flow's partitioned provider: the outer attention
+    override is bypassed, so the selected backend only sees stateless dense or
+    sparse calls and the route is fixed by the stage geometry and diagnostics.
+    An equal-grid stage keeps Core BSA's block producer. That producer carries
+    calibration statistics between calls, so its route is part of the identity.
     """
 
     __slots__ = ("_runtime",)
@@ -139,8 +148,17 @@ class PartitionedNativeHistoryPolicy:
 
         if options.get(PARTITIONED_STAGE_KEY) is not self._runtime or sol_attention_selected(options):
             return None
+        producer = self._runtime.sparse_producer
+        if producer is not None and producer.active:
+            mode = options.get(CONTINUATION_FORECASTING_KEY, "off")
+            if options.get("h3_flow_stage") not in CONTINUATION_FORECASTING_STAGES[mode]:
+                return None  # every step stays an actual model call
+        route = () if producer is None else producer.route(layout=layout, options=options, model=model)
+        if route is None:
+            return None
         return (
             *self.identity(),
+            *route,
             repr(getattr(layout, "signature", None)),
             getattr(layout, "seq_len", None),
             tuple(getattr(layout, "segments", ())),
@@ -151,8 +169,64 @@ class PartitionedNativeHistoryPolicy:
         return (PARTITIONED_NATIVE_HISTORY_POLICY, self.identity())
 
     def accept_receipts(self, receipts) -> bool:
+        producer = self._runtime.sparse_producer
+        if producer is not None and producer.expected is not None:
+            return tuple(receipts) == producer.expected
         expected = self.receipt()
         return bool(receipts) and all(item == expected for item in receipts)
+
+
+class EqualGridSparseProducer:
+    """Core BSA's block producer as seen by one equal-grid sampler stage.
+
+    ``record`` observes each block call. ``route`` predicts the next model call
+    from the producer state and publishes the receipts which that call must
+    produce. A call that mixes producer and ordinary blocks is not predicted.
+    """
+
+    __slots__ = ("_blocks", "expected")
+
+    def __init__(self) -> None:
+        self._blocks = {}
+        self.expected = None
+
+    def record(self, attention, block, rows, options) -> None:
+        cells = dict(zip(attention.__code__.co_freevars, attention.__closure__ or (), strict=True))
+        patch = cells["patch"].cell_contents if "patch" in cells else None
+        sink = options.get(ATTENTION_BACKEND_RECEIPTS_KEY)
+        if not isinstance(getattr(patch, "pooled", None), dict) or not callable(getattr(patch, "dense_reason", None)):
+            self._blocks.pop(block, None)
+            if isinstance(sink, list):
+                sink.append((EQUAL_GRID_PRODUCER_RECEIPT, block, "unrecognized"))
+            return
+        self._blocks[block] = patch
+        if isinstance(sink, list):
+            sink.append(self._receipt(patch, block, rows, options))
+
+    @property
+    def active(self) -> bool:
+        return bool(self._blocks)
+
+    def forget(self, block) -> None:
+        self._blocks.pop(block, None)
+
+    @staticmethod
+    def _receipt(patch, block, rows, options) -> tuple:
+        key = (block, rows, tuple(options.get("uuids", ())))
+        return (EQUAL_GRID_PRODUCER_RECEIPT, id(patch), block, rows, "primed" if key in patch.pooled else "cold")
+
+    def route(self, *, layout, options, model) -> tuple | None:
+        self.expected = None
+        if not self._blocks:
+            return ()
+        count = len(getattr(model, "blocks", ()))
+        rows = getattr(layout, "seq_len", None)
+        if set(self._blocks) != set(range(count)) or type(rows) is not int:
+            return None
+        if any(patch.dense_reason(options, rows, block) is not None for block, patch in self._blocks.items()):
+            return None
+        self.expected = tuple(self._receipt(self._blocks[block], block, rows, options) for block in range(count))
+        return self.expected
 
 
 def _record_history_receipt(options) -> None:
@@ -217,18 +291,28 @@ def is_core_sparse_callable(function, qualname) -> bool:
     return source.parts[-2:] == ("comfy_extras", "nodes_sparse_attention.py")
 
 
-def partitioned_block_extra(extra):
+def partitioned_block_extra(extra, *, producer=None, block=None):
     """Keep Core BSA's block producer from bypassing partitioned attention.
 
     Its producer projects and attends internally without the additive mask or
     VDN's learned branch. The normal block attention reaches the selected BSA
     override, which retains its native masked/rectangular fallback behavior.
     Other block and attention replacements keep their existing execution.
+
+    With ``producer`` the stage has one grid and unit key measure, so no mask is
+    needed. The producer stays, as in a first chunk, and its route is recorded.
     """
     original = extra["original_block"]
 
     def call(args):
-        if is_core_sparse_callable(args.get("attention"), "make_h3_block_patch.<locals>.attention"):
+        attention = args.get("attention")
+        selected = is_core_sparse_callable(attention, "make_h3_block_patch.<locals>.attention")
+        if producer is not None:
+            if selected:
+                producer.record(attention, block, int(args["img"].shape[0]), args["transformer_options"])
+            else:
+                producer.forget(block)
+        elif selected:
             args = dict(args)
             args.pop("attention")
         return original(args)

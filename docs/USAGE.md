@@ -98,6 +98,7 @@ frame_gauge_repair               = false
 frame_gauge_residual_mode        = off
 provider_boundary_stabilization  = soft_support_v1
 capture_boundary_witness         = false
+continuation_forecasting         = off
 vdn_temporal_carrier_policy      = native_grid_then_map_v1
 handoff_transfer_control         = learned_3d
 spatial_stage_control            = progressive_uniform_source

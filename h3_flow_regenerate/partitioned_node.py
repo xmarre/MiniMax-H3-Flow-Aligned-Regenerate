@@ -11,7 +11,7 @@ from .handoff import ProgressiveTargetInputConfig
 from .legacy_diagnostics import retire_low_replay_controls
 from .metrics import H3FlowMetrics
 from .nodes import H3ProgressiveTargetInputHandoff, pixel_to_safe_latent
-from .partitioned_attention import sol_attention_selected
+from .partitioned_attention import CONTINUATION_FORECASTING_KEY, CONTINUATION_FORECASTING_STAGES, sol_attention_selected
 from .partitioned_diagnostics import (
     PARTITIONED_AUDIO_GUIDED_OVERLAP_MODE_OPTIONS,
     PARTITIONED_AUDIO_GUIDED_OVERLAP_MODE_SAMPLER_EXACT_TIMESTEP,
@@ -806,6 +806,18 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
             },
         )
         spec["optional"]["capture_boundary_witness"] = copy.deepcopy(legacy["required"]["capture_boundary_witness"])
+        spec["optional"]["continuation_forecasting"] = (
+            list(CONTINUATION_FORECASTING_STAGES),
+            {
+                "default": "off",
+                "tooltip": (
+                    "Whether Spectrum may skip model calls in continuation chunks that use the core sparse attention "
+                    "node. off (default) runs every step. low_and_probe allows skipping before the high refinement "
+                    "only. all_stages also allows it during the high refinement, which is faster. Skipped steps change "
+                    "the generated frames; the protected prefix stays exact."
+                ),
+            },
+        )
         return spec
 
     def patch(
@@ -831,7 +843,10 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
         metrics=None,
         temporal_weight=0.20,
         capture_boundary_witness=False,
+        continuation_forecasting="off",
     ):
+        if continuation_forecasting not in CONTINUATION_FORECASTING_STAGES:
+            raise ValueError(f"continuation_forecasting must be one of {list(CONTINUATION_FORECASTING_STAGES)}")
         if audio_guided_overlap_mode not in ("sampler_mask_exact_timestep", "exact_mask", "sampler_mask"):
             raise ValueError("native source continuation requires a coherent audio mask mode")
         if source_prefix_projection not in ("native_source_carry", "latent_bicubic", "native_source_carry_target_band"):
@@ -839,7 +854,7 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
                 "native source continuation supports native_source_carry, native_source_carry_target_band "
                 "or latent_bicubic"
             )
-        return super().patch(
+        patched, metrics = super().patch(
             model=model,
             trajectory=trajectory,
             source_mode=source_mode,
@@ -865,6 +880,12 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
             uniform_source_detail_transport=uniform_source_detail_transport,
             capture_boundary_witness=capture_boundary_witness,
         )
+        transformer = dict(patched.model_options.get("transformer_options", {}))
+        transformer.pop(CONTINUATION_FORECASTING_KEY, None)
+        if continuation_forecasting != "off":
+            transformer[CONTINUATION_FORECASTING_KEY] = continuation_forecasting
+        patched.model_options["transformer_options"] = transformer
+        return patched, metrics
 
 
 NODE_CLASS_MAPPINGS = {
