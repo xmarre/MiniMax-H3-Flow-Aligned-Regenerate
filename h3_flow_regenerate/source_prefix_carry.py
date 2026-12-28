@@ -17,6 +17,7 @@ from .decode_context import _frames, video_latent_fingerprint
 
 SOURCE_PREFIX_CARRY_KEY = "h3_flow_source_prefix_carry_v1"
 SOURCE_PREFIX_CARRY_POLICY = "native_source_carry_v1"
+REFINEMENT_POLICY = "native_source_carry_refinement_v1"
 SOURCE_PREFIX_TARGET_BAND_POLICY = "native_source_carry_target_band_v1"
 # Latent-space constants for target-band reconciliation, in source latent cells
 # (16 source pixels each). The band is a mirror-padded Gaussian low-pass with
@@ -72,7 +73,10 @@ class SourcePrefixCarry:
     cannot enter it. No generated state is retained on CUDA.
     """
 
-    def __init__(self, *, target_band=False):
+    def __init__(self, *, target_band=False, refinement=False):
+        self.refinement = bool(refinement)
+        self._provider = None
+        self._protected = 0
         self.target_band = bool(target_band)
         self._lock = threading.Lock()
         self._thread = None
@@ -100,6 +104,8 @@ class SourcePrefixCarry:
                 self._snapshot = self._pending
                 self._generation = self._pending.generation
         finally:
+            self._provider = None
+            self._protected = 0
             self._source = self._pending = None
             self._initial = False
             self._thread = self._guider = None
@@ -132,6 +138,13 @@ class SourcePrefixCarry:
             raise RuntimeError("native source carry already staged a clean prediction for this chunk")
         self._source = _owned_video(video)
 
+    def stage_provider(self, video):
+        """Own the learned prediction before re-noising or any suffix edits."""
+        self._require_transaction()
+        if self._source is None or self._provider is not None:
+            raise RuntimeError("expected one learned prediction after the source prediction")
+        self._provider = _owned_video(video)
+
     def prepare_success(self, target):
         self._require_transaction()
         started = time.perf_counter()
@@ -143,6 +156,19 @@ class SourcePrefixCarry:
             a >= b for a, b in zip(source.shape[-2:], target.shape[-2:], strict=True)
         ):
             raise ValueError("native source carry requires paired temporal lengths and a larger target grid")
+        if self.refinement:
+            from .geometry import resize_spatial_5d
+
+            if self._provider is None or self._provider.shape != target.shape:
+                raise RuntimeError("missing matching learned prediction for refinement carry")
+            # Only newly generated rows received target refinement. Never
+            # reapply an innovation to history shared across three chunks.
+            fresh = slice(self._protected, None)
+            delta = target[:, :, fresh] - self._provider[:, :, fresh]
+            self._provider = None
+            source[:, :, fresh].add_(resize_spatial_5d(delta, *source.shape[-2:]))
+            if not torch.isfinite(source).all():
+                raise ValueError("non-finite source refinement carry")
         hashes = {
             n: hashlib.sha256(target[:, :, -n:].contiguous().numpy().tobytes()).hexdigest()
             for n in range(2, target.shape[2] + 1, 5)
@@ -151,13 +177,15 @@ class SourcePrefixCarry:
             source, tuple(target.shape[-2:]), hashes, self._generation + 1, self._sequence(), self._initial
         )
         return {
-            "policy": SOURCE_PREFIX_CARRY_POLICY,
+            "policy": REFINEMENT_POLICY if self.refinement else SOURCE_PREFIX_CARRY_POLICY,
             "generation": self._pending.generation,
             "source_shape": list(source.shape),
             "target_shape": list(target.shape),
             "retained_cpu_bytes": source.numel() * source.element_size(),
             "retained_cuda_bytes": 0,
-            "source_role": "low_probe_clean_prediction_at_handoff_sigma",
+            "source_role": "source_with_target_refinement"
+            if self.refinement
+            else "low_probe_clean_prediction_at_handoff_sigma",
             "sequence": self._pending.sequence,
             "initial_chunk": self._pending.initial,
             "explicit_session_id_present": self._pending.sequence is not None and self._pending.sequence[0] is not None,
@@ -203,10 +231,11 @@ class SourcePrefixCarry:
             raise RuntimeError(
                 "native_source_carry prefix does not match the preceding returned target suffix, grid or temporal phase"
             )
+        self._protected = n
         projected = snapshot.source[:, :, -n:].clone()
         return projected, {
-            "policy": SOURCE_PREFIX_CARRY_POLICY,
-            "mode": "native_source_carry",
+            "policy": REFINEMENT_POLICY if self.refinement else SOURCE_PREFIX_CARRY_POLICY,
+            "mode": "native_source_carry_refinement" if self.refinement else "native_source_carry",
             "generation": snapshot.generation,
             "previous_sequence": snapshot.sequence,
             "current_sequence": sequence,
@@ -223,7 +252,9 @@ class SourcePrefixCarry:
             "projected_prefix": video_latent_fingerprint(projected),
             "previous_source_token_span": [int(snapshot.source.shape[2]) - n, int(snapshot.source.shape[2])],
             "native_temporal_phase_verified": True,
-            "source_role": "previous_chunk_low_probe_clean_prediction_at_handoff_sigma",
+            "source_role": "previous_source_with_target_refinement"
+            if self.refinement
+            else "previous_chunk_low_probe_clean_prediction_at_handoff_sigma",
             "scope": "protected_prefix_only_before_low_sampling",
             "extra_h3_nfe": 0,
             "extra_vae_decode_calls": 0,

@@ -398,3 +398,38 @@ def test_prefix_longer_than_previous_generated_suffix_pairs_the_same_time_range(
     assert receipt["previous_sequence"] == (None, 2) and receipt["current_sequence"] == (None, 3)
     assert torch.equal(carried, source_2[:, :, -12:])
     assert torch.equal(carried[:, :, :7], source_1[:, :, -7:])
+
+
+def test_refinement_carry_uses_only_new_target_changes_and_rolls_back():
+    from h3_flow_regenerate.geometry import resize_spatial_5d
+
+    source, target = pair()
+    owner = SourcePrefixCarry(refinement=True)
+    with owner.transaction(object()):
+        owner.begin_initial()
+        owner.stage_source(source)
+        owner.stage_provider(target)
+        owner.prepare_success(target)
+    assert torch.equal(owner._snapshot.source, source)
+    previous = owner._snapshot
+    with pytest.raises(InterruptedError), owner.transaction(object()):
+        owner.stage_source(source)
+        owner.stage_provider(target)
+        raise InterruptedError
+    assert owner._provider is None and owner._snapshot is previous
+    with owner.transaction(object()):
+        prefix, _ = owner.project(target[:, :, -12:], 4, 6)
+        next_source = source.clone()
+        next_source[:, :, :12] = prefix
+        owner.stage_source(next_source)
+        owner.stage_provider(target)
+        final = target + 0.25
+        final[:, :, :12] = target[:, :, -12:]
+        owner.prepare_success(final)
+    expected = next_source[:, :, 12:] + resize_spatial_5d((final - target)[:, :, 12:], 4, 6)
+    with owner.transaction(object()):
+        third, report = owner.project(final[:, :, -12:], 4, 6)
+    assert torch.equal(third[:, :, :7], prefix[:, :, -7:])
+    assert torch.equal(third[:, :, 7:], expected)
+    assert report["policy"] == "native_source_carry_refinement_v1"
+    assert owner._provider is None
