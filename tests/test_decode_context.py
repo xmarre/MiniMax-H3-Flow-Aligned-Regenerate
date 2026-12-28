@@ -132,6 +132,7 @@ def native_temporal_decoder():
         namespace,
     )
     decoder = namespace["NativeTemporal"]()
+    decoder.noncausal = False
     decoder.tokens_chunk_size = 5
     decoder.token_overlap = 2
     decoder.token_drop = 3

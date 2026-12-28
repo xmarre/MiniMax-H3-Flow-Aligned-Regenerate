@@ -201,3 +201,25 @@ def test_plain_native_carry_bytes_are_unchanged_by_target_band_support(monkeypat
     projection = fixture._events(run.metrics, "partitioned_source_prefix_projection")[0]
     assert projection["policy"] == "native_source_carry_v1"
     assert "target_band" not in projection
+
+
+def test_refinement_carry_scheduler_preserves_exact_history(monkeypatch, backend):
+    baseline = _run(monkeypatch, backend)
+    exact, audio = unpack_streams(baseline.latent_image, baseline.shapes)
+    prior = exact.clone()
+    prior[:, :, -PROTECTED_T:] = exact[:, :, :PROTECTED_T]
+    source = resize_spatial_5d(prior, *fixture.SOURCE_HW)
+    owner = SourcePrefixCarry(refinement=True)
+    with owner.transaction(object()):
+        owner.begin_initial()
+        owner.stage_source(source)
+        owner.stage_provider(prior - 0.125)
+        owner.prepare_success(prior)
+    expected = owner._snapshot.source[:, :, -PROTECTED_T:]
+    run = _run(monkeypatch, backend, owner)
+    assert [call["stage"] for call in run.calls] == ["low", "probe", "high"]
+    assert torch.equal(run.upscaler.inputs[0][:, :, :PROTECTED_T], expected)
+    video, sound = unpack_streams(run.result, run.shapes)
+    assert torch.equal(video[:, :, :PROTECTED_T], exact[:, :, :PROTECTED_T])
+    assert torch.equal(sound[..., :4], audio[..., :4])
+    assert owner._snapshot.generation == 2 and owner._provider is None

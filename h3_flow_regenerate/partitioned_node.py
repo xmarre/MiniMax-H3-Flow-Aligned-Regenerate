@@ -793,7 +793,12 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
             "Adds no model or VAE call. May affect suffix detail; compare rendered output."
         )
         spec["required"]["source_prefix_projection"] = (
-            ["native_source_carry", "latent_bicubic", "native_source_carry_target_band"],
+            [
+                "native_source_carry",
+                "latent_bicubic",
+                "native_source_carry_target_band",
+                "native_source_carry_refinement",
+            ],
             {
                 "default": "native_source_carry_target_band",
                 "tooltip": (
@@ -801,7 +806,9 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
                     "The complete sequence must use this same MODEL. Latent bicubic reconstructs the "
                     "source prefix from the target prefix. Target band (default) takes the carry's low latent band "
                     "from the resized returned target and keeps carry detail only where their structure agrees, so "
-                    "the reduced-grid stage continues the rendered scene. No mode modifies protected target bytes."
+                    "the reduced-grid stage continues the rendered scene. Experimental refinement carry adds "
+                    "the downsampled change from learned transfer to final output to the source prediction. "
+                    "No mode modifies protected target bytes."
                 ),
             },
         )
@@ -834,10 +841,15 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
     ):
         if audio_guided_overlap_mode not in ("sampler_mask_exact_timestep", "exact_mask", "sampler_mask"):
             raise ValueError("native source continuation requires a coherent audio mask mode")
-        if source_prefix_projection not in ("native_source_carry", "latent_bicubic", "native_source_carry_target_band"):
+        if source_prefix_projection not in (
+            "native_source_carry",
+            "latent_bicubic",
+            "native_source_carry_target_band",
+            "native_source_carry_refinement",
+        ):
             raise ValueError(
-                "native source continuation supports native_source_carry, native_source_carry_target_band "
-                "or latent_bicubic"
+                "native source continuation supports native_source_carry, native_source_carry_target_band, "
+                "native_source_carry_refinement or latent_bicubic"
             )
         return super().patch(
             model=model,

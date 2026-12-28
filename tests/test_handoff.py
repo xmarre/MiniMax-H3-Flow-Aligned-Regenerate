@@ -727,3 +727,30 @@ def test_warping_conditional_state_changes_the_handoff_noise_realization():
         rtol=1e-10,
         atol=1e-10,
     )
+
+
+def test_refinement_observation_keeps_initial_handoff_identical():
+    from h3_flow_regenerate.source_prefix_carry import SourcePrefixCarry
+
+    state, x0, shapes, _, _ = packed()
+    options = dict(
+        source_packed_state=state,
+        source_x0_packed=x0,
+        source_shapes=shapes,
+        sigma=0.4,
+        target_h=8,
+        target_w=10,
+        seed=456,
+        transfer_mode="learned_3d",
+        learned_upscaler=FakeLearnedProvider(),
+    )
+    reference, _ = build_handoff_state(**options)
+    owner = SourcePrefixCarry(refinement=True)
+    source = unpack_streams(x0, shapes)[0]
+    with owner.transaction(object()):
+        owner.begin_initial()
+        owner.stage_source(source)
+        candidate, _ = build_handoff_state(**options, observe_learned=owner.stage_provider)
+        assert torch.equal(candidate, reference)
+        owner.prepare_success(torch.full((1, 24, 2, 8, 10), 5.0))
+    assert torch.equal(owner._snapshot.source, source)

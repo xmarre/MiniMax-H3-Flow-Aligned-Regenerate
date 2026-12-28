@@ -314,7 +314,12 @@ def load_replay_operands(
             expected_head = resize_spatial_5d(native_head, h, w, mode="bicubic")
         elif (
             projection_policy
-            in ("native_vae_rgb_roundtrip_v1", "native_source_carry_v1", "native_source_carry_target_band_v1")
+            in (
+                "native_vae_rgb_roundtrip_v1",
+                "native_source_carry_v1",
+                "native_source_carry_target_band_v1",
+                "native_source_carry_refinement_v1",
+            )
             and uniform_source
         ):
             from .decode_context import video_latent_fingerprint
@@ -799,8 +804,11 @@ def audit_local_boundary(
         if name == "source_grid":
             projection_policy = identity.get("source_prefix_projection_policy")
             target_band = projection_policy == "native_source_carry_target_band_v1"
-            carried = target_band or projection_policy == "native_source_carry_v1"
-            if target_band:
+            refinement = projection_policy == "native_source_carry_refinement_v1"
+            carried = target_band or refinement or projection_policy == "native_source_carry_v1"
+            if refinement:
+                state_role = "uniform_source_with_previous_refinement_residual"
+            elif target_band:
                 state_role = "uniform_source_with_target_band_reconciled_previous_native_head"
             elif carried:
                 state_role = "uniform_source_with_previous_native_clean_prediction_head"

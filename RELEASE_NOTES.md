@@ -1243,3 +1243,9 @@ v0.2.0 added the optional `learned_3d` handoff provider for Progressive Target I
 # MiniMax H3 Flow-Aligned Regenerate v0.1.0
 
 Initial public release: H3 trajectory capture, flow-aligned second-pass guidance, progressive target-input handoff, Continuum refine-state guidance, runtime metrics and the initial experimental research controls.
+
+## Unreleased — experimental refinement carry
+
+Native Source Continuation offers `native_source_carry_refinement` as an opt-in
+[projection](docs/NATIVE_SOURCE_PREFIX_CARRY.md#experimental-refinement-carry).
+Existing projection modes and defaults are unchanged.
