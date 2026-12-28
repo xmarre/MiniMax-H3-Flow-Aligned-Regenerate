@@ -351,6 +351,8 @@ class PartitionedStageRuntime:
     # Exact target-grid visual context for the opt-in uniform-source candidate.
     # Generated video still has one native source-grid recurrence.
     exact_prefix_visual_context: PartitionedStagePlan | None = None
+    # Core BSA's block producer when this stage's geometry lets it stay active.
+    sparse_producer: object = None
 
 
 def build_partitioned_stage_plan(
