@@ -573,3 +573,99 @@ def test_nested_component_wall_does_not_reset_transfer_peak():
     assert summary["flow_stages"][1]["peak_allocated_mib"] == 72 * 1024.0
     assert len(resets) == 3
     assert any(span["name"] == "flow.handoff_learned_upscale_wall" for span in snapshot["spans"])
+
+
+def test_prediction_scope_and_counter_cleanup(tmp_path, monkeypatch):
+    kitchen = types.SimpleNamespace(sol_attn_chunked=lambda *a, **kw: 7)
+
+    class Guider:
+        def outer_predict_noise(self, fail=False):
+            value = kitchen.sol_attn_chunked(None, 1, 1, None, None, kmean=None)
+            if fail:
+                raise RuntimeError("cancel")
+            return value
+
+    modules = {"comfy.samplers": types.SimpleNamespace(CFGGuider=Guider), "comfy_kitchen": kitchen}
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: None)
+    original = kitchen.sol_attn_chunked
+    hooks.install(modules)
+    try:
+        with pytest.raises(RuntimeError, match="cancel"):
+            Guider().outer_predict_noise(True)
+        assert lt._prediction.get() is None
+        assert Guider().outer_predict_noise() == 7
+        assert kitchen.sol_attn_chunked() == 7
+        spans = [s for s in hooks.trace.snapshot()["spans"] if s["name"] == "sampling.prediction"]
+        assert len(spans) == 2
+        for span in spans:
+            assert span["fields"] == {"sparse_calls": 1, "sparse_cold": 1}
+            assert "host_start" in span and "host_end" in span
+    finally:
+        hooks.uninstall()
+    assert kitchen.sol_attn_chunked is original
+
+
+def test_timing_only_counts_completed_pairs():
+    class Event:
+        def __init__(self, ready):
+            self.ready = ready
+
+        def query(self):
+            return self.ready
+
+        def elapsed_time(self, other):
+            assert self.ready and other.ready
+            return 3.25
+
+    fields = {}
+    lt._collect_completed(fields, [("mlp", Event(True), Event(False)), ("mlp", Event(True), Event(True))])
+    assert fields == {"mlp_ms": 3.25, "mlp_timed": 1}
+
+
+def test_reader_receipt_does_not_consume_inputs(tmp_path):
+    reader = types.SimpleNamespace(_items=[(55, 128), (74, 512)], _direct_files={"a": None, "b": 3})
+    weights = types.SimpleNamespace(weight_reader=lambda tensors: reader)
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install({"comfy.samplers": types.SimpleNamespace(CFGGuider=object), "comfy.file_weights": weights})
+    try:
+        tensors = iter([1])
+        assert weights.weight_reader(tensors) is reader
+        assert next(tensors) == 1
+        event = next(s for s in hooks.trace.snapshot()["spans"] if s["name"] == "weights.reader")
+        assert event["fields"]["eligible_bytes"] == 640
+        assert event["fields"]["direct_handles"] == 1
+    finally:
+        hooks.uninstall()
+
+
+def test_late_preview_registration_and_worker_thread(tmp_path):
+    import threading
+
+    modules = _fake_comfy(FakeClock())
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install(modules)
+    frames = types.SimpleNamespace(nbytes=77)
+    owner = types.SimpleNamespace(
+        _frames_to_arrays=lambda data, size: data, _tiny_vae_decode_frames=lambda **kw: frames
+    )
+    original = owner._frames_to_arrays
+    modules["nodes"] = types.SimpleNamespace(
+        NODE_CLASS_MAPPINGS={"ModelPreviewOverrideKJ": type("Node", (), {"__module__": "preview_module"})}
+    )
+    modules["preview_module"] = owner
+    try:
+        # Sampling can be interrupted before any model calls.
+        guider = modules["comfy.samplers"].CFGGuider
+        with pytest.raises(TypeError):
+            guider.sample()
+        assert owner._tiny_vae_decode_frames(max_frames=24) is frames
+        worker = threading.Thread(target=owner._frames_to_arrays, args=(frames, 1024))
+        worker.start()
+        worker.join()
+        spans = [s for s in hooks.trace.snapshot()["spans"] if s["subsystem"] == "preview"]
+        assert [s["fields"] for s in spans] == [{"requested_frames": 24}, {"input_bytes": 77}]
+        assert spans[0]["thread"] != spans[1]["thread"]
+    finally:
+        hooks.uninstall()
+    assert owner._frames_to_arrays is original
