@@ -1,9 +1,10 @@
 """Opt-in, low-overhead lifecycle trace for complete H3 generation prompts.
 
+Timing events on the calling stream are queried without waiting at prediction return.
 The trace answers where a prompt's wall time goes *outside* transformer
 arithmetic: text-encoder and VAE work, model load/offload traffic, memory
 admission, CUDA cache trims, Python garbage collection and the gaps between
-ComfyUI nodes. It records monotonic host timestamps only and never
+ComfyUI nodes. It records monotonic host timestamps and never
 synchronizes CUDA. Span boundary probes query the current CUDA stream
 without waiting for completion. That result does not establish that the whole
 GPU was idle (other streams may still have work), nor does it classify the
@@ -126,6 +127,128 @@ def _reset_cuda_peaks() -> bool:
     except Exception:
         return False
     return True
+
+
+def _host_sample():
+    """Cumulative counters. Adjacent spans also expose the intervening gap."""
+    if sys.platform != "linux":
+        return {}
+    try:
+        import resource
+
+        process = resource.getrusage(resource.RUSAGE_SELF)
+        thread = resource.getrusage(resource.RUSAGE_THREAD)
+        return {
+            "minor": process.ru_minflt,
+            "major": process.ru_majflt,
+            "thread_minor": thread.ru_minflt,
+            "cpu_s": process.ru_utime + process.ru_stime,
+            "thread_cpu_s": thread.ru_utime + thread.ru_stime,
+            "input_blocks": process.ru_inblock,
+        }
+    except (ImportError, AttributeError, OSError, ValueError):
+        return {}
+
+
+_prediction = contextvars.ContextVar("h3_prediction", default=None)
+
+
+_SAMPLE_CALLS = (1, 25, 50)
+_parent_component = contextvars.ContextVar("h3_component", default=None)
+
+
+def _sample_chunks(factory, device_tensor):
+    # Time next() only. The consumer stages each result between calls. Do not
+    # retain the yielded projection across the following allocation.
+    def chunks():
+        iterator = iter(factory())
+        timed = _component("qkv", 0)(lambda _: next(iterator))
+        while True:
+            try:
+                yield timed(device_tensor)
+            except StopIteration:
+                return
+
+    return chunks
+
+
+def _component(label, tensor_index=None):
+    def factory(original):
+        def wrapped(*args, **kwargs):
+            current = _prediction.get()
+            if current is None or current[0] != threading.get_ident():
+                return original(*args, **kwargs)
+            _, fields, events = current
+            if label == "order" and _parent_component.get() != "sparse":
+                return original(*args, **kwargs)
+            if label == "fc2" and (_parent_component.get() != "mlp" or len(args) < 3 or args[2] != "swiglu"):
+                return original(*args, **kwargs)
+            key = label + "_calls"
+            fields[key] = fields.get(key, 0) + 1
+            if label == "sparse" and len(args) == 5 and "kmean" in kwargs and kwargs["kmean"] is None:
+                fields["sparse_cold"] = fields.get("sparse_cold", 0) + 1
+            if (
+                label == "sparse"
+                and fields[key] in _SAMPLE_CALLS
+                and len(args) == 5
+                and callable(args[0])
+                and "key_order_from" in kwargs
+            ):
+                args = (_sample_chunks(args[0], args[3]), *args[1:])
+            timing = None
+            cuda = _torch_cuda()
+            detail = label in ("qkv", "order", "fc2")
+            if (
+                cuda is not None
+                and len(events) < 255 + int(not detail)
+                and (not detail or fields.get("detail_pairs", 0) < 150)
+            ):
+                with contextlib.suppress(Exception):
+                    tensor = args[tensor_index if tensor_index is not None else (3 if label == "sparse" else 1)]
+                    if (
+                        tensor.is_cuda
+                        and tensor.device.index == cuda.current_device()
+                        and not cuda.is_current_stream_capturing()
+                    ):
+                        stream = cuda.current_stream()
+                        start = cuda.Event(enable_timing=True)
+                        end = cuda.Event(enable_timing=True)
+                        start.record(stream)
+                        timing = (stream, start, end)
+            parent = None
+            if label in ("sparse", "mlp"):
+                parent = _parent_component.set(label if fields[key] in _SAMPLE_CALLS else None)
+            try:
+                result = original(*args, **kwargs)
+            except StopIteration:
+                if label == "qkv":
+                    fields[key] -= 1
+                raise
+            finally:
+                if parent is not None:
+                    _parent_component.reset(parent)
+            if timing is not None:
+                with contextlib.suppress(Exception):
+                    stream, start, end = timing
+                    end.record(stream)
+                    if len(events) < 256:
+                        events.append((label, start, end))
+                        if detail:
+                            fields["detail_pairs"] = fields.get("detail_pairs", 0) + 1
+            return result
+
+        return wrapped
+
+    return factory
+
+
+def _collect_completed(fields, events):
+    for label, start, end in events:
+        with contextlib.suppress(Exception):
+            if end.query() and start.query():
+                elapsed = start.elapsed_time(end)
+                fields[label + "_ms"] = fields.get(label + "_ms", 0.0) + elapsed
+                fields[label + "_timed"] = fields.get(label + "_timed", 0) + 1
 
 
 def host_pressure_probe() -> dict[str, int] | None:
@@ -341,6 +464,9 @@ class LifecycleTrace:
             record["peaks_reset"] = bool(self._reset_peaks())
         if memory:
             record["memory_start"] = self._safe_probe()
+        host = subsystem in {"node", "sampler", "sampling_detail", "vae", "preview"}
+        if host:
+            record["host_start"] = _host_sample()
         record["start_ns"] = self._clock()
         try:
             yield record["fields"]
@@ -350,6 +476,8 @@ class LifecycleTrace:
         finally:
             record["end_ns"] = self._clock()
             _parent_span.reset(token)
+            if host:
+                record["host_end"] = _host_sample()
             if memory:
                 record["memory_end"] = self._safe_probe()
             self._append(record)
@@ -562,7 +690,8 @@ class ComfyLifecycleHooks:
             self._install_sd(sd)
         samplers = modules.get("comfy.samplers")
         if samplers is not None and hasattr(samplers, "CFGGuider"):
-            self._install_sampler(samplers.CFGGuider)
+            self._install_sampler(samplers.CFGGuider, modules)
+            self._install_details(modules)
         execution = modules.get("execution")
         if execution is not None:
             self._install_execution(execution)
@@ -699,17 +828,124 @@ class ComfyLifecycleHooks:
             for method in ("decode", "decode_tiled", "encode", "encode_tiled"):
                 self._replace(vae, method, self._simple(f"vae.{method}", "vae"), f"VAE.{method}")
 
-    def _install_sampler(self, guider: Any) -> None:
+    def _install_sampler(self, guider: Any, modules) -> None:
         trace = self.trace
+
+        preview_lock = threading.Lock()
+
+        def preview(label):
+            def factory(original):
+                def wrapped(*args, **kwargs):
+                    with trace.span(label, "preview", memory=False) as fields:
+                        if label == "preview.decode":
+                            with contextlib.suppress(Exception):
+                                fields["requested_frames"] = int(kwargs["max_frames"])
+                        if label == "preview.resize":
+                            with contextlib.suppress(Exception):
+                                fields["input_bytes"] = int(args[0].nbytes)
+                        return original(*args, **kwargs)
+
+                return wrapped
+
+            return factory
+
+        def install_preview():
+            # Custom nodes may register after the trace is installed. Resolve the
+            # class through the live registry without importing another package.
+            registry = getattr(modules.get("nodes"), "NODE_CLASS_MAPPINGS", {})
+            node = registry.get("ModelPreviewOverrideKJ")
+            if node is None:
+                return
+            owner = modules.get(node.__module__)
+            with preview_lock:
+                for method, label in (
+                    ("_tiny_vae_decode_frames", "preview.decode"),
+                    ("_frames_to_arrays", "preview.resize"),
+                    ("_encode_mp4", "preview.mp4"),
+                    ("_encode_animated_webp", "preview.webp"),
+                ):
+                    self._replace(owner, method, preview(label), label)
 
         def factory(original):
             def wrapped(*args, **kwargs):
+                with contextlib.suppress(Exception):
+                    install_preview()
                 with trace.span("sampler.cfg_guider_sample", "sampler", reset_peaks=True):
                     return original(*args, **kwargs)
 
             return wrapped
 
         self._replace(guider, "sample", factory, "CFGGuider.sample")
+
+    def _install_details(self, modules):
+        trace = self.trace
+
+        def detail(label):
+            def factory(original):
+                def wrapped(*args, **kwargs):
+                    with trace.span(label, "sampling_detail", memory=False) as fields:
+                        if label != "sampling.prediction":
+                            return original(*args, **kwargs)
+                        memory = modules.get("comfy.memory_management")
+                        if memory is not None:
+                            fields["aimdo_enabled"] = getattr(memory, "aimdo_enabled", None)
+                        events = []
+                        token = _prediction.set((threading.get_ident(), fields, events))
+                        try:
+                            return original(*args, **kwargs)
+                        finally:
+                            _prediction.reset(token)
+                            _collect_completed(fields, events)
+
+                return wrapped
+
+            return factory
+
+        for module, cls, method, label in (
+            ("comfy.samplers", "CFGGuider", "outer_predict_noise", "sampling.prediction"),
+            ("comfy.samplers", "KSamplerX0Inpaint", "__call__", "sampling.masked_step"),
+            ("comfy.model_base", "BaseModel", "apply_model", "sampling.model"),
+            ("comfy.utils", "ProgressBar", "update_absolute", "sampling.progress"),
+            ("comfy.ldm.minimax.vae", "FrameWriter", "write", "vae.frame_write"),
+        ):
+            owner = getattr(modules.get(module), cls, None)
+            if owner is not None and method in vars(owner):
+                self._replace(owner, method, detail(label), label)
+
+        def reader_factory(original):
+            def wrapped(*args, **kwargs):
+                reader = original(*args, **kwargs)
+                with contextlib.suppress(Exception):
+                    items = reader._items
+                    trace.instant(
+                        "weights.reader",
+                        "weight_io",
+                        {
+                            "reader": type(reader).__name__,
+                            "eligible_tensors": len(items),
+                            "eligible_bytes": sum(size for _, size in items),
+                            "direct_handles": sum(
+                                fd is not None for fd in getattr(reader, "_direct_files", {}).values()
+                            ),
+                        },
+                        memory=False,
+                    )
+                return reader
+
+            return wrapped
+
+        self._replace(modules.get("comfy.file_weights"), "weight_reader", reader_factory, "weights.reader")
+        kitchen = modules.get("comfy_kitchen")
+        block = getattr(modules.get("comfy.ldm.minimax.model"), "DiTBlock", None)
+        self._replace(kitchen, "sol_attn_chunked", _component("sparse"), "sol_attn_chunked")
+        self._replace(
+            modules.get("comfy_kitchen.backends.cuda"),
+            "_key_order_from_carriers",
+            _component("order", 0),
+            "spark.key_order",
+        )
+        self._replace(modules.get("comfy.ops"), "linear_input_act", _component("fc2", 1), "ops.linear_input_act")
+        self._replace(block, "_fused_mlp_residual", _component("mlp"), "DiTBlock._fused_mlp_residual")
 
     def _install_execution(self, execution: Any) -> None:
         trace = self.trace
