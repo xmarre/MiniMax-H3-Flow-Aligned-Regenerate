@@ -153,22 +153,48 @@ def _host_sample():
 _prediction = contextvars.ContextVar("h3_prediction", default=None)
 
 
-def _component(label):
+_SAMPLE_CALLS = (1, 25, 50)
+
+
+def _sample_chunks(factory, device_tensor):
+    # Time next() only. The consumer stages each result between calls. Do not
+    # retain the yielded projection across the following allocation.
+    def chunks():
+        iterator = iter(factory())
+        timed = _component("qkv", 0)(lambda _: next(iterator))
+        while True:
+            try:
+                yield timed(device_tensor)
+            except StopIteration:
+                return
+
+    return chunks
+
+
+def _component(label, tensor_index=None):
     def factory(original):
         def wrapped(*args, **kwargs):
             current = _prediction.get()
             if current is None or current[0] != threading.get_ident():
                 return original(*args, **kwargs)
             _, fields, events = current
+            if label == "order" and fields.get("sparse_calls") not in _SAMPLE_CALLS:
+                return original(*args, **kwargs)
+            if label == "fc2" and (fields.get("mlp_calls") not in _SAMPLE_CALLS
+                                   or len(args) < 3 or args[2] != "swiglu"):
+                return original(*args, **kwargs)
             key = label + "_calls"
             fields[key] = fields.get(key, 0) + 1
             if label == "sparse" and len(args) == 5 and "kmean" in kwargs and kwargs["kmean"] is None:
                 fields["sparse_cold"] = fields.get("sparse_cold", 0) + 1
+            if (label == "sparse" and fields[key] in _SAMPLE_CALLS
+                    and len(args) == 5 and callable(args[0]) and "key_order_from" in kwargs):
+                args = (_sample_chunks(args[0], args[3]), *args[1:])
             timing = None
             cuda = _torch_cuda()
             if cuda is not None and len(events) < 256:
                 with contextlib.suppress(Exception):
-                    tensor = args[3] if label == "sparse" else args[1]
+                    tensor = args[tensor_index if tensor_index is not None else (3 if label == "sparse" else 1)]
                     if (
                         tensor.is_cuda
                         and tensor.device.index == cuda.current_device()
@@ -179,7 +205,12 @@ def _component(label):
                         end = cuda.Event(enable_timing=True)
                         start.record(stream)
                         timing = (stream, start, end)
-            result = original(*args, **kwargs)
+            try:
+                result = original(*args, **kwargs)
+            except StopIteration:
+                if label == "qkv":
+                    fields[key] -= 1
+                raise
             if timing is not None:
                 with contextlib.suppress(Exception):
                     stream, start, end = timing
@@ -888,6 +919,9 @@ class ComfyLifecycleHooks:
         kitchen = modules.get("comfy_kitchen")
         block = getattr(modules.get("comfy.ldm.minimax.model"), "DiTBlock", None)
         self._replace(kitchen, "sol_attn_chunked", _component("sparse"), "sol_attn_chunked")
+        self._replace(modules.get("comfy_kitchen.backends.cuda"), "_key_order_from_carriers",
+                      _component("order", 0), "spark.key_order")
+        self._replace(modules.get("comfy.ops"), "linear_input_act", _component("fc2", 1), "ops.linear_input_act")
         self._replace(block, "_fused_mlp_residual", _component("mlp"), "DiTBlock._fused_mlp_residual")
 
     def _install_execution(self, execution: Any) -> None:

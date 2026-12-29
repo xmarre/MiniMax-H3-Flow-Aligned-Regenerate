@@ -669,3 +669,29 @@ def test_late_preview_registration_and_worker_thread(tmp_path):
     finally:
         hooks.uninstall()
     assert owner._frames_to_arrays is original
+
+
+def test_sampled_chunks_keep_factory_lazy_and_count_only_yields(monkeypatch):
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: None)
+    fields = {}
+    calls = []
+
+    def chunks():
+        calls.append(1)
+        yield 2
+        yield 3
+
+    def consume(factory, *args, **kwargs):
+        assert not calls
+        return list(factory())
+
+    token = lt._prediction.set((lt.threading.get_ident(), fields, []))
+    try:
+        assert lt._component("sparse")(consume)(chunks, 2, 1, None, None, key_order_from=0) == [2, 3]
+        assert fields == {"sparse_calls": 1, "qkv_calls": 2}
+        assert lt._component("order", 0)(sum)([4]) == 4
+        fields["sparse_calls"] = 2
+        assert lt._component("order", 0)(sum)([5]) == 5
+        assert fields["order_calls"] == 1
+    finally:
+        lt._prediction.reset(token)
