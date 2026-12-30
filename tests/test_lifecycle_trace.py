@@ -726,3 +726,86 @@ def test_detail_budget_preserves_outer_timings(monkeypatch):
         assert lt._parent_component.get() is None
     finally:
         lt._prediction.reset(token)
+
+
+def test_call_snapshot_preserves_stage_peaks_and_partial_allocator_stats(monkeypatch):
+    cuda = types.SimpleNamespace(
+        memory_stats=lambda: {"num_alloc_retries": 3, "inactive_split_bytes.all.current": 123},
+        mem_get_info=lambda: (100, 200),
+    )
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
+    assert "num_alloc_retries" not in lt.cuda_memory_probe()
+    resets = []
+    trace = lt.LifecycleTrace(clock=FakeClock(), reset_peaks=lambda: resets.append(True))
+    hooks = lt.ComfyLifecycleHooks(trace, lambda: None)
+    hooks.install({})
+    try:
+        H3FlowMetrics().event("model_call", stage="low", actual=True)
+    finally:
+        hooks.uninstall()
+    point = next(s for s in trace.spans if s["name"] == "flow.model_call")
+    assert point["memory_end"]["num_alloc_retries"] == 3
+    assert point["memory_end"]["inactive_split_bytes.all.current"] == 123
+    assert point["memory_end"]["driver_free"] == 100
+    assert "num_ooms" not in point["memory_end"]
+    assert not resets
+
+
+def test_prediction_history_and_sampled_allocations(tmp_path, monkeypatch):
+    kitchen = types.SimpleNamespace(sol_attn_chunked=lambda *a, **kw: 7)
+    cuda = types.SimpleNamespace(
+        is_current_stream_capturing=lambda: False,
+        memory_allocated=lambda: 456,
+        memory_reserved=lambda: 789,
+        mem_get_info=lambda: (321, 1000),
+        memory_stats=lambda: {"inactive_split_bytes.all.current": 17},
+    )
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
+
+    class Guider:
+        runtime = types.SimpleNamespace(
+            prediction_history_tensor_bytes=456,
+            prediction_history_length=3,
+            prediction_history_device="cuda:1",
+            _backend_history=types.SimpleNamespace(opaque_points=2),
+            stats=types.SimpleNamespace(backend_opaque_actual_calls=4),
+            offline_archive=types.SimpleNamespace(tensor_bytes=50, history_storage="system_ram"),
+        )
+
+        def __init__(self):
+            self.model_options = {
+                "spectrum_h3_binding": types.SimpleNamespace(runtime=self.runtime),
+                "transformer_options": {"h3_flow_continuation_forecasting_v1": "off"},
+            }
+
+        def outer_predict_noise(self):
+            self.runtime.prediction_history_tensor_bytes = 123
+            self.runtime.prediction_history_length = 2
+            self.runtime.prediction_history_device = "cpu"
+            self.runtime.offline_archive = None
+            for _ in range(50):
+                kitchen.sol_attn_chunked(None, 1, 1, None, None)
+
+    modules = {"comfy.samplers": types.SimpleNamespace(CFGGuider=Guider), "comfy_kitchen": kitchen}
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install(modules)
+    try:
+        Guider().outer_predict_noise()
+        fields = next(s["fields"] for s in hooks.trace.spans if s["name"] == "sampling.prediction")
+        assert fields["continuation_forecasting_entry"] == "off"
+        assert fields["spectrum_history_bytes_entry"] == 456
+        assert fields["spectrum_history_device_entry"] == "cuda:1"
+        assert fields["spectrum_history_device"] == "cpu"
+        assert fields["spectrum_opaque_points"] == 2
+        assert fields["spectrum_backend_opaque_actual_calls"] == 4
+        assert fields["spectrum_offline_archive_bytes_entry"] == 50
+        assert fields["spectrum_offline_archive_bytes"] == 0
+        assert fields["sparse_25_reserved"] == 789
+        assert fields["sparse_50_inactive_split_bytes"] == 17
+        assert fields["sparse_1_driver_free"] == 321
+        assert fields["spectrum_history_bytes"] == 123
+        assert fields["spectrum_history_points"] == 2
+        assert [fields[f"sparse_{n}_allocated"] for n in (1, 25, 50)] == [456] * 3
+        assert "sparse_2_allocated" not in fields
+    finally:
+        hooks.uninstall()
