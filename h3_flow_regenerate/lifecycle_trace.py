@@ -94,7 +94,45 @@ def _torch_cuda():
     return cuda
 
 
-def cuda_memory_probe() -> dict[str, Any] | None:
+def _spectrum_snapshot(fields, args, suffix=""):
+    """Read each optional counter independently. Never store runtime or tensor objects."""
+    try:
+        runtime = args[0].model_options["spectrum_h3_binding"].runtime
+    except Exception:
+        return
+    for name, read in (
+        ("history_bytes", lambda: int(runtime.prediction_history_tensor_bytes)),
+        ("history_points", lambda: int(runtime.prediction_history_length)),
+        ("history_device", lambda: runtime.prediction_history_device),
+        ("history_storage", lambda: runtime.config.history_storage),
+        ("offline_smoothing_replay", lambda: runtime.config.offline_smoothing_replay),
+        ("offline_phase", lambda: runtime.offline_phase),
+        ("opaque_points", lambda: int(runtime._backend_history.opaque_points)),
+        ("backend_opaque_actual_calls", lambda: int(runtime.stats.backend_opaque_actual_calls)),
+        ("offline_archive_bytes", lambda: int(runtime.offline_archive.tensor_bytes)
+         if runtime.offline_archive is not None else 0),
+        ("offline_archive_storage", lambda: runtime.offline_archive.history_storage),
+    ):
+        with contextlib.suppress(Exception):
+            value = read()
+            if name == "history_device" and value is not None:
+                value = str(value)
+            if value is None or isinstance(value, (str, bool, int)):
+                fields[f"spectrum_{name}{suffix}"] = value
+
+
+def _sample_component_memory(cuda, fields, prefix):
+    for name, read in (
+        ("allocated", lambda: cuda.memory_allocated()),
+        ("reserved", lambda: cuda.memory_reserved()),
+        ("inactive_split_bytes", lambda: cuda.memory_stats()["inactive_split_bytes.all.current"]),
+        ("driver_free", lambda: cuda.mem_get_info()[0]),
+    ):
+        with contextlib.suppress(Exception):
+            fields[f"{prefix}_{name}"] = int(read())
+
+
+def cuda_memory_probe(*, detailed: bool = False) -> dict[str, Any] | None:
     """Return allocator and driver memory without initializing or synchronizing CUDA."""
     cuda = _torch_cuda()
     if cuda is None:
@@ -115,6 +153,14 @@ def cuda_memory_probe() -> dict[str, Any] | None:
         probe["driver_error"] = type(exc).__name__
     with contextlib.suppress(Exception):
         probe["stream_idle"] = bool(cuda.current_stream().query())
+    if not detailed:
+        return probe
+    with contextlib.suppress(Exception):
+        stats = cuda.memory_stats()
+        for key in ("num_alloc_retries", "num_ooms", "inactive_split_bytes.all.current",
+                    "active_bytes.all.current", "num_sync_all_streams"):
+            if key in stats:
+                probe[key] = int(stats[key])
     return probe
 
 
@@ -197,6 +243,10 @@ def _component(label, tensor_index=None):
                 args = (_sample_chunks(args[0], args[3]), *args[1:])
             timing = None
             cuda = _torch_cuda()
+            if cuda is not None and label in ("sparse", "mlp") and fields[key] in _SAMPLE_CALLS:
+                with contextlib.suppress(Exception):
+                    if not cuda.is_current_stream_capturing():
+                        _sample_component_memory(cuda, fields, f"{label}_{fields[key]}")
             detail = label in ("qkv", "order", "fc2")
             if (
                 cuda is not None
@@ -505,13 +555,15 @@ class LifecycleTrace:
             "instant": True,
         }
         if memory:
-            record["memory_end"] = self._safe_probe()
+            record["memory_end"] = self._safe_probe(detailed=subsystem == "flow_metrics")
         if reset_peaks and self.stage_peaks:
             record["peaks_reset"] = bool(self._reset_peaks())
         self._append(record)
 
-    def _safe_probe(self) -> dict[str, Any] | None:
+    def _safe_probe(self, *, detailed: bool = False) -> dict[str, Any] | None:
         try:
+            if detailed and self._memory_probe is cuda_memory_probe:
+                return cuda_memory_probe(detailed=True)
             return self._memory_probe()
         except Exception as exc:
             return {"probe_error": type(exc).__name__}
@@ -890,12 +942,14 @@ class ComfyLifecycleHooks:
                         if memory is not None:
                             fields["aimdo_enabled"] = getattr(memory, "aimdo_enabled", None)
                         events = []
+                        _spectrum_snapshot(fields, args, "_entry")
                         token = _prediction.set((threading.get_ident(), fields, events))
                         try:
                             return original(*args, **kwargs)
                         finally:
                             _prediction.reset(token)
                             _collect_completed(fields, events)
+                            _spectrum_snapshot(fields, args)
 
                 return wrapped
 
@@ -1001,7 +1055,7 @@ class ComfyLifecycleHooks:
                         f"flow.{kind}",
                         "flow_metrics",
                         _scalar_fields(fields),
-                        memory=stage_end,
+                        memory=stage_end or kind == "model_call",
                         reset_peaks=stage_end,
                     )
                 return original(self_, kind, **fields)
