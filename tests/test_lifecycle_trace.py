@@ -726,3 +726,52 @@ def test_detail_budget_preserves_outer_timings(monkeypatch):
         assert lt._parent_component.get() is None
     finally:
         lt._prediction.reset(token)
+
+
+def test_call_snapshot_preserves_stage_peaks_and_partial_allocator_stats(monkeypatch):
+    cuda = types.SimpleNamespace(
+        memory_stats=lambda: {"num_alloc_retries": 3, "inactive_split_bytes.all.current": 123},
+        mem_get_info=lambda: (100, 200),
+    )
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
+    resets = []
+    trace = lt.LifecycleTrace(clock=FakeClock(), reset_peaks=lambda: resets.append(True))
+    hooks = lt.ComfyLifecycleHooks(trace, lambda: None)
+    hooks.install({})
+    try:
+        H3FlowMetrics().event("model_call", stage="low", actual=True)
+    finally:
+        hooks.uninstall()
+    point = next(s for s in trace.spans if s["name"] == "flow.model_call")
+    assert point["memory_end"]["num_alloc_retries"] == 3
+    assert point["memory_end"]["inactive_split_bytes.all.current"] == 123
+    assert point["memory_end"]["driver_free"] == 100
+    assert "num_ooms" not in point["memory_end"]
+    assert not resets
+
+
+def test_prediction_history_and_sampled_allocations(tmp_path, monkeypatch):
+    kitchen = types.SimpleNamespace(sol_attn_chunked=lambda *a, **kw: 7)
+    cuda = types.SimpleNamespace(is_current_stream_capturing=lambda: False, memory_allocated=lambda: 456)
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
+
+    class Guider:
+        runtime = types.SimpleNamespace(prediction_history_tensor_bytes=123, prediction_history_length=2)
+        model_options = {"spectrum_h3_binding": types.SimpleNamespace(runtime=runtime)}
+
+        def outer_predict_noise(self):
+            for _ in range(50):
+                kitchen.sol_attn_chunked(None, 1, 1, None, None)
+
+    modules = {"comfy.samplers": types.SimpleNamespace(CFGGuider=Guider), "comfy_kitchen": kitchen}
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install(modules)
+    try:
+        Guider().outer_predict_noise()
+        fields = next(s["fields"] for s in hooks.trace.spans if s["name"] == "sampling.prediction")
+        assert fields["spectrum_history_bytes"] == 123
+        assert fields["spectrum_history_points"] == 2
+        assert [fields[f"sparse_{n}_allocated"] for n in (1, 25, 50)] == [456] * 3
+        assert "sparse_2_allocated" not in fields
+    finally:
+        hooks.uninstall()

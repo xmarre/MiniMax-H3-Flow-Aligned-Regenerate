@@ -115,6 +115,12 @@ def cuda_memory_probe() -> dict[str, Any] | None:
         probe["driver_error"] = type(exc).__name__
     with contextlib.suppress(Exception):
         probe["stream_idle"] = bool(cuda.current_stream().query())
+    with contextlib.suppress(Exception):
+        stats = cuda.memory_stats()
+        for key in ("num_alloc_retries", "num_ooms", "inactive_split_bytes.all.current",
+                    "active_bytes.all.current", "num_sync_all_streams"):
+            if key in stats:
+                probe[key] = int(stats[key])
     return probe
 
 
@@ -197,6 +203,10 @@ def _component(label, tensor_index=None):
                 args = (_sample_chunks(args[0], args[3]), *args[1:])
             timing = None
             cuda = _torch_cuda()
+            if cuda is not None and label in ("sparse", "mlp") and fields[key] in _SAMPLE_CALLS:
+                with contextlib.suppress(Exception):
+                    if not cuda.is_current_stream_capturing():
+                        fields[f"{label}_{fields[key]}_allocated"] = int(cuda.memory_allocated())
             detail = label in ("qkv", "order", "fc2")
             if (
                 cuda is not None
@@ -896,6 +906,11 @@ class ComfyLifecycleHooks:
                         finally:
                             _prediction.reset(token)
                             _collect_completed(fields, events)
+                            with contextlib.suppress(Exception):
+                                binding = args[0].model_options.get("spectrum_h3_binding")
+                                runtime = binding.runtime
+                                fields["spectrum_history_bytes"] = int(runtime.prediction_history_tensor_bytes)
+                                fields["spectrum_history_points"] = int(runtime.prediction_history_length)
 
                 return wrapped
 
@@ -1001,7 +1016,7 @@ class ComfyLifecycleHooks:
                         f"flow.{kind}",
                         "flow_metrics",
                         _scalar_fields(fields),
-                        memory=stage_end,
+                        memory=stage_end or kind == "model_call",
                         reset_peaks=stage_end,
                     )
                 return original(self_, kind, **fields)
