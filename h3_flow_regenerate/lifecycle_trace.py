@@ -106,6 +106,13 @@ def _spectrum_snapshot(fields, args, suffix=""):
         return
     for name, read in (
         ("history_bytes", lambda: int(runtime.prediction_history_tensor_bytes)),
+        ("model_aware_mode", lambda: runtime.config.model_aware_mode),
+        ("model_aware_active", lambda: bool(runtime._model_aware_enabled())),
+        ("separate_stage_histories", lambda: bool(runtime._run.separate_stage_histories)),
+        ("residual_experiment", lambda: bool(runtime._residual_experiment_enabled())),
+        ("effective_tail", lambda: max(runtime.config.tail_actual_steps, runtime._run.min_tail_actual_steps)),
+        ("terminal_releases", lambda: int(runtime.stats.terminal_history_releases)),
+        ("terminal_released_bytes", lambda: int(runtime.stats.terminal_history_released_bytes)),
         ("history_points", lambda: int(runtime.prediction_history_length)),
         ("history_device", lambda: runtime.prediction_history_device),
         ("history_storage", lambda: runtime.config.history_storage),

@@ -768,7 +768,11 @@ def test_prediction_history_and_sampled_allocations(tmp_path, monkeypatch):
             prediction_history_length=3,
             prediction_history_device="cuda:1",
             _backend_history=types.SimpleNamespace(opaque_points=2),
-            stats=types.SimpleNamespace(backend_opaque_actual_calls=4),
+            stats=types.SimpleNamespace(
+                backend_opaque_actual_calls=4, terminal_history_releases=1, terminal_history_released_bytes=456
+            ),
+            config=types.SimpleNamespace(model_aware_mode="full", tail_actual_steps=1),
+            _run=types.SimpleNamespace(min_tail_actual_steps=2, separate_stage_histories=False),
             offline_archive=types.SimpleNamespace(tensor_bytes=50, history_storage="system_ram"),
         )
 
@@ -793,6 +797,12 @@ def test_prediction_history_and_sampled_allocations(tmp_path, monkeypatch):
         Guider().outer_predict_noise()
         fields = next(s["fields"] for s in hooks.trace.spans if s["name"] == "sampling.prediction")
         assert fields["continuation_forecasting_entry"] == "off"
+        assert fields["spectrum_model_aware_mode"] == "full"
+        assert fields["spectrum_effective_tail"] == 2
+        assert fields["spectrum_separate_stage_histories"] is False
+        assert fields["spectrum_terminal_releases"] == 1
+        assert fields["spectrum_terminal_released_bytes"] == 456
+        assert "spectrum_residual_experiment" not in fields
         assert fields["spectrum_history_bytes_entry"] == 456
         assert fields["spectrum_history_device_entry"] == "cuda:1"
         assert fields["spectrum_history_device"] == "cpu"
