@@ -620,7 +620,136 @@ def test_timing_only_counts_completed_pairs():
 
     fields = {}
     lt._collect_completed(fields, [("mlp", Event(True), Event(False)), ("mlp", Event(True), Event(True))])
-    assert fields == {"mlp_ms": 3.25, "mlp_timed": 1}
+    assert fields == {"mlp_ms": 3.25, "mlp_timed": 1, "mlp_pending": 1}
+
+
+def test_failed_event_queries_are_counted_and_not_retried():
+    def fail():
+        raise RuntimeError
+
+    fields = {}
+    bad = types.SimpleNamespace(query=fail)
+    assert lt._collect_completed(fields, [("mlp", bad, bad)]) == []
+    assert fields == {"mlp_event_errors": 1}
+
+
+def test_late_events_are_collected_and_remaining_ones_reported(tmp_path):
+    ready = set()
+
+    def event(name):
+        return types.SimpleNamespace(query=lambda: name in ready, elapsed_time=lambda end: 2.0)
+
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    with hooks.trace.span("sampling.prediction", "sampling_detail", memory=False) as first:
+        hooks._collect(first, [("sparse", event("a"), event("a"), 1), ("sparse", event("b"), event("b"), 2)])
+    recorded = hooks.trace.spans[0]["fields"]
+    assert recorded == {"sparse_pending": 2}
+    ready.add("b")
+    second = {}
+    hooks._collect(second, [("mlp", event("b"), event("b"), 1)])
+    assert second == {"mlp_ms": 2.0, "mlp_timed": 1}
+    assert recorded["sparse_pending"] == 1 and recorded["sparse_longest_gpu_call"] == 2
+    written = json.loads(hooks.flush("p").read_text())
+    assert written["spans"][0]["fields"]["sparse_pending"] == 1
+    assert hooks._pending == []
+    ready.add("a")
+    hooks._collect()
+    assert recorded["sparse_pending"] == 1
+
+
+def _mlp_modules():
+    def linear_input_act(layer, x, activation, **kwargs):
+        return x
+
+    ops = types.SimpleNamespace(linear_input_act=linear_input_act)
+
+    class MLP:
+        def forward(self, x, residual=None):
+            return ops.linear_input_act(None, x, "swiglu", residual=residual)
+
+        forward._fuses_residual = forward
+
+    class DiTBlock:
+        mlp = MLP()
+
+        def _fused_mlp_residual(self, x):
+            self.mlp.forward(x, residual=x)
+            return self.mlp.forward(x, residual=x)
+
+    modules = {
+        "comfy.samplers": types.SimpleNamespace(CFGGuider=object),
+        "comfy.ops": ops,
+        "comfy.ldm.minimax.model": types.SimpleNamespace(DiTBlock=DiTBlock, MLP=MLP),
+    }
+    return modules, DiTBlock, MLP
+
+
+def test_mlp_counters_cover_fused_and_separate_calls(tmp_path, monkeypatch):
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: None)
+    modules, DiTBlock, MLP = _mlp_modules()
+    original = MLP.forward
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install(modules)
+    try:
+        # Core only fuses while the marker names the method that is installed.
+        assert MLP.forward is not original and MLP.forward._fuses_residual is MLP.forward
+        fields = {}
+        token = lt._prediction.set((lt.threading.get_ident(), fields, []))
+        try:
+            assert DiTBlock()._fused_mlp_residual(3) == 3
+            assert fields == {"mlp_calls": 1, "fc2_calls": 2}
+            assert MLP().forward(4) == 4
+            assert fields == {"mlp_calls": 1, "mlp_forward_calls": 1, "fc2_calls": 3}
+            for _ in range(24):
+                DiTBlock()._fused_mlp_residual(3)
+            # Calls 1 and 25 are sampled. The nested forwards of the others stay covered.
+            assert fields == {"mlp_calls": 25, "mlp_forward_calls": 1, "fc2_calls": 5}
+        finally:
+            lt._prediction.reset(token)
+    finally:
+        hooks.uninstall()
+    assert MLP.forward is original and original._fuses_residual is original
+
+
+@pytest.mark.parametrize("scope", ["none", "sampled", "unsampled"])
+def test_component_wrapper_does_not_extend_input_lifetime(monkeypatch, scope):
+    import sys
+    import weakref
+
+    if sys.version_info < (3, 12):
+        pytest.skip("argument tuples outlive the call")
+
+    class Tensor:
+        is_cuda = True
+        device = types.SimpleNamespace(index=0)
+
+    event = types.SimpleNamespace(record=lambda stream: None)
+    cuda = types.SimpleNamespace(
+        current_device=lambda: 0,
+        current_stream=lambda: 1,
+        is_current_stream_capturing=lambda: False,
+        Event=lambda **kwargs: event,
+    )
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
+    released = []
+
+    def consume(layer, x, activation, **kwargs):
+        ref = weakref.ref(x)
+        del x
+        released.append(ref() is None)
+
+    consume(None, Tensor(), "swiglu", residual=None)
+    events = []
+    current = None if scope == "none" else (lt.threading.get_ident(), {}, events)
+    prediction = lt._prediction.set(current)
+    parent = lt._parent_component.set(("mlp", scope == "sampled"))
+    try:
+        lt._component("fc2", 1)(consume)(None, Tensor(), "swiglu", residual=None)
+    finally:
+        lt._parent_component.reset(parent)
+        lt._prediction.reset(prediction)
+    assert released == [True, True]
+    assert len(events) == (scope == "sampled")
 
 
 def test_reader_receipt_does_not_consume_inputs(tmp_path):
@@ -716,13 +845,306 @@ def test_detail_budget_preserves_outer_timings(monkeypatch):
             return sum(factory())
 
         sparse = lt._component("sparse")(consume)
-        mlp = lt._component("mlp")(lambda *args: None)
+        mlp = lt._component("mlp_forward")(lambda *args: None)
         for _ in range(50):
             assert sparse(lambda: iter(range(60)), 60, 1, tensor, None, key_order_from=0) == 1770
             mlp(None, tensor)
+            mlp(None, tensor)
         assert fields["qkv_calls"] == 180
         assert fields["detail_pairs"] == 150
-        assert len(events) == 250
+        labels = [item[0] for item in events]
+        assert labels.count("sparse") == 50 and labels.count("mlp_forward") == 100
+        assert len(events) == 300
         assert lt._parent_component.get() is None
     finally:
         lt._prediction.reset(token)
+
+
+def test_call_snapshot_preserves_stage_peaks_and_partial_allocator_stats(monkeypatch):
+    cuda = types.SimpleNamespace(
+        memory_stats=lambda: {"num_alloc_retries": 3, "inactive_split_bytes.all.current": 123},
+        mem_get_info=lambda: (100, 200),
+    )
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
+    assert "num_alloc_retries" not in lt.cuda_memory_probe()
+    resets = []
+    trace = lt.LifecycleTrace(clock=FakeClock(), reset_peaks=lambda: resets.append(True))
+    hooks = lt.ComfyLifecycleHooks(trace, lambda: None)
+    hooks.install({})
+    try:
+        H3FlowMetrics().event("model_call", stage="low", actual=True)
+    finally:
+        hooks.uninstall()
+    point = next(s for s in trace.spans if s["name"] == "flow.model_call")
+    assert point["memory_end"]["num_alloc_retries"] == 3
+    assert point["memory_end"]["inactive_split_bytes.all.current"] == 123
+    assert point["memory_end"]["driver_free"] == 100
+    assert "num_ooms" not in point["memory_end"]
+    assert not resets
+
+
+def test_prediction_history_and_sampled_allocations(tmp_path, monkeypatch):
+    kitchen = types.SimpleNamespace(sol_attn_chunked=lambda *a, **kw: 7)
+    cuda = types.SimpleNamespace(
+        is_current_stream_capturing=lambda: False,
+        memory_allocated=lambda: 456,
+        memory_reserved=lambda: 789,
+        mem_get_info=lambda: (321, 1000),
+        memory_stats=lambda: {"inactive_split_bytes.all.current": 17},
+    )
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
+
+    class Guider:
+        runtime = types.SimpleNamespace(
+            prediction_history_tensor_bytes=456,
+            prediction_history_length=3,
+            prediction_history_device="cuda:1",
+            _backend_history=types.SimpleNamespace(opaque_points=2),
+            stats=types.SimpleNamespace(
+                backend_opaque_actual_calls=4, terminal_history_releases=1, terminal_history_released_bytes=456
+            ),
+            config=types.SimpleNamespace(model_aware_mode="full", tail_actual_steps=1),
+            _run=types.SimpleNamespace(min_tail_actual_steps=2, separate_stage_histories=False),
+            offline_archive=types.SimpleNamespace(tensor_bytes=50, history_storage="system_ram"),
+        )
+
+        def __init__(self):
+            self.model_options = {
+                "spectrum_h3_binding": types.SimpleNamespace(runtime=self.runtime),
+                "transformer_options": {"h3_flow_continuation_forecasting_v1": "off"},
+            }
+
+        def outer_predict_noise(self):
+            self.runtime.prediction_history_tensor_bytes = 123
+            self.runtime.prediction_history_length = 2
+            self.runtime.prediction_history_device = "cpu"
+            self.runtime.offline_archive = None
+            for _ in range(50):
+                kitchen.sol_attn_chunked(None, 1, 1, None, None)
+
+    modules = {"comfy.samplers": types.SimpleNamespace(CFGGuider=Guider), "comfy_kitchen": kitchen}
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install(modules)
+    try:
+        Guider().outer_predict_noise()
+        fields = next(s["fields"] for s in hooks.trace.spans if s["name"] == "sampling.prediction")
+        assert fields["continuation_forecasting_entry"] == "off"
+        assert fields["spectrum_model_aware_mode"] == "full"
+        assert fields["spectrum_effective_tail"] == 2
+        assert fields["spectrum_separate_stage_histories"] is False
+        assert fields["spectrum_terminal_releases"] == 1
+        assert fields["spectrum_terminal_released_bytes"] == 456
+        assert "spectrum_residual_experiment" not in fields
+        assert fields["spectrum_history_bytes_entry"] == 456
+        assert fields["spectrum_history_device_entry"] == "cuda:1"
+        assert fields["spectrum_history_device"] == "cpu"
+        assert fields["spectrum_opaque_points"] == 2
+        assert fields["spectrum_backend_opaque_actual_calls"] == 4
+        assert fields["spectrum_offline_archive_bytes_entry"] == 50
+        assert fields["spectrum_offline_archive_bytes"] == 0
+        assert fields["sparse_25_reserved"] == 789
+        assert fields["sparse_50_inactive_split_bytes"] == 17
+        assert fields["sparse_1_driver_free"] == 321
+        assert fields["spectrum_history_bytes"] == 123
+        assert fields["spectrum_history_points"] == 2
+        assert [fields[f"sparse_{n}_allocated"] for n in (1, 25, 50)] == [456] * 3
+        assert "sparse_2_allocated" not in fields
+    finally:
+        hooks.uninstall()
+
+
+@pytest.mark.parametrize("offset", [-3, 0, 3])
+def test_clock_comparison_excludes_idle_time_and_keeps_elapsed(offset):
+    clock, wall = FakeClock(), FakeClock()
+    trace = lt.LifecycleTrace(clock=clock, wall_clock=wall, memory_probe=lambda: {})
+    wall.advance(90)
+    with trace.span("comfy.prompt", "prompt"):
+        clock.advance(10)
+        wall.advance(10 + offset)
+    summary = analyze_trace(trace.snapshot())
+    assert summary["wall_s"] == 10
+    assert ("Timing unreliable" in format_report(summary)) == bool(offset)
+
+
+def test_legacy_sampler_detects_thread_time_excess_only():
+    clock = FakeClock()
+    trace = lt.LifecycleTrace(clock=clock, memory_probe=lambda: {})
+    with trace.span("sampler.cfg_guider_sample", "sampler"):
+        clock.advance(100)
+    span = trace.spans[0]
+    del span["wall_start_ns"], span["wall_end_ns"]
+    span["host_start"] = {"thread_cpu_s": 3, "cpu_s": 3}
+    span["host_end"] = {"thread_cpu_s": 103, "cpu_s": 500}
+    assert not analyze_trace(trace.snapshot())["timing_warnings"]
+    span["host_end"]["thread_cpu_s"] += 5
+    assert "thread CPU exceeds elapsed time by 5.000 s" in format_report(analyze_trace(trace.snapshot()))
+
+
+def test_frame_worker_spans_and_restoration(tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    class FrameWriter:
+        def _prepare_pages(self):
+            return 17
+
+        def _copy_on_stream(self):
+            return self._prepare_pages()
+
+    original = FrameWriter._copy_on_stream
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install(
+        {
+            "comfy.samplers": types.SimpleNamespace(CFGGuider=object),
+            "comfy.ldm.minimax.vae": types.SimpleNamespace(FrameWriter=FrameWriter),
+        }
+    )
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(FrameWriter()._copy_on_stream).result() == 17
+        spans = {s["name"]: s for s in hooks.trace.spans}
+        worker = spans["vae.frame_copy"]
+        pages = spans["vae.prepare_pages"]
+        assert worker["thread"] == pages["thread"] != threading.get_ident()
+        assert pages["parent"] == worker["id"]
+        assert "host_start" in worker and "host_end" in pages
+    finally:
+        hooks.uninstall()
+    assert FrameWriter._copy_on_stream is original
+
+
+def test_adapter_counts_are_scoped_and_do_not_hold_outputs(tmp_path):
+    import weakref
+
+    import torch
+
+    class Term:
+        scale = -0.5
+
+        def add_(self, output):
+            return output
+
+    class Vdn:
+        def _apply(self, module, x, output):
+            return output.clone()
+
+    class Guider:
+        def sample(self):
+            return self.outer_predict_noise()
+
+        def outer_predict_noise(self):
+            module = types.SimpleNamespace(forward=True)
+            out = torch.ones(3, 5)
+            assert Term().add_(out) is out
+            Vdn()._apply(module, out, output=out)
+            return weakref.ref(Vdn()._apply(module, out, out))
+
+    modules = {
+        "comfy.samplers": types.SimpleNamespace(CFGGuider=Guider),
+        "comfy.weight_adapter.bypass": types.SimpleNamespace(LowRank=Term),
+    }
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    original = Term.add_, Vdn._apply
+    hooks.install(modules)
+    modules["vdn_h3.apply"] = types.SimpleNamespace(_PostForwardLoRA=Vdn)
+    try:
+        for _ in range(2):
+            assert Guider().sample()() is None
+        predictions = [s for s in hooks.trace.spans if s["name"] == "sampling.prediction"]
+        assert len(predictions) == 2
+        for span in predictions:
+            groups = span["fields"]["adapter_calls"]
+            assert groups["low_rank/5/torch.float32"]["min_scale"] == -0.5
+            assert groups["vdn_functional_wrapped/5/torch.float32"] == {"calls": 2, "max_bytes": 60, "shape": [3, 5]}
+    finally:
+        hooks.uninstall()
+    assert (Term.add_, Vdn._apply) == original
+
+
+def test_slowest_completed_sparse_event_keeps_original_ordinal():
+    event = types.SimpleNamespace(query=lambda: True, elapsed_time=lambda end: end.elapsed)
+    first = types.SimpleNamespace(query=lambda: False, elapsed=88)
+    second = types.SimpleNamespace(query=lambda: True, elapsed=23)
+    fields = {}
+    lt._collect_completed(fields, [("sparse", event, first, 1), ("sparse", event, second, 2)])
+    assert fields["sparse_longest_gpu_call"] == 2 and fields["sparse_longest_gpu_ms"] == 23
+
+
+def test_nvml_identity_check_respects_remapped_cuda_ordinal(monkeypatch):
+    identifier = "12345678-1234-1234-1234-123456789abc"
+    reader = lt.NvmlReader.__new__(lt.NvmlReader)
+    reader._handle = None
+
+    def read_uuid(handle, name, size):
+        name.value = ("GPU-" + identifier).encode()
+        return 0
+
+    reader._lib = types.SimpleNamespace(nvmlDeviceGetUUID=read_uuid)
+    cuda = types.SimpleNamespace(
+        get_device_properties=lambda i: types.SimpleNamespace(uuid=identifier if i == 1 else "other")
+    )
+    monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
+    assert reader.matches_cuda(1)
+    assert not reader.matches_cuda(0)
+    for form in ("gpu-" + identifier, "GPU-" + identifier.upper()):
+        monkeypatch.setattr(cuda, "get_device_properties", lambda i, form=form: types.SimpleNamespace(uuid=form))
+        assert reader.matches_cuda(1)
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_nvml_reader_balances_its_reference(monkeypatch, available):
+    references = []
+    library = types.SimpleNamespace(
+        nvmlInit_v2=lambda: references.append(1) or 0,
+        nvmlShutdown=lambda: references.pop() and 0,
+        nvmlDeviceGetHandleByIndex_v2=lambda index, handle: 0 if available else 6,
+    )
+    monkeypatch.setattr(lt, "_load_nvml", lambda: library)
+    if available:
+        reader = lt.NvmlReader()
+        assert references == [1]
+        reader.close()
+        reader.close()
+    else:
+        with pytest.raises(OSError, match="unavailable"):
+            lt.NvmlReader()
+    assert references == []
+
+
+def test_vdn_observer_is_installed_once_by_concurrent_samplers(tmp_path):
+    import threading
+
+    class Vdn:
+        def _apply(self, module, x, output):
+            return output
+
+    class Guider:
+        def sample(self):
+            return None
+
+    original = Vdn._apply
+    modules = {"comfy.samplers": types.SimpleNamespace(CFGGuider=Guider)}
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install(modules)
+    modules["vdn_h3.apply"] = types.SimpleNamespace(_PostForwardLoRA=Vdn)
+    replace, inside, overlaps = hooks._replace, [], []
+
+    def slow(*args):
+        overlaps.append(len(inside))
+        inside.append(1)
+        threading.Event().wait(0.02)
+        replace(*args)
+        inside.pop()
+
+    hooks._replace = slow
+    workers = [threading.Thread(target=Guider().sample) for _ in range(4)]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        assert overlaps == [0] * 4
+        assert Vdn._apply.__wrapped__ is original
+    finally:
+        hooks.uninstall()
+    assert Vdn._apply is original
