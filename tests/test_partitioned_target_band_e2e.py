@@ -1709,7 +1709,8 @@ def test_uniform_coupled_entry_retains_measured_residual_without_frame_gauge(mon
     assert run.binding.active_capture is None
 
 
-def test_short_continuation_keeps_exact_streams_probe_and_progress(monkeypatch):
+@pytest.mark.parametrize("sampler", ["euler", "res_multistep"])
+def test_short_continuation_keeps_exact_streams_probe_and_progress(monkeypatch, sampler):
     from h3_flow_regenerate.handoff import CONTINUATION_STEPS_KEY
     from h3_flow_regenerate.sigma import flow_shift
 
@@ -1723,7 +1724,8 @@ def test_short_continuation_keeps_exact_streams_probe_and_progress(monkeypatch):
         spatial_stage_control=PARTITIONED_SPATIAL_STAGE_UNIFORM_SOURCE,
         extra_transformer_options={CONTINUATION_STEPS_KEY: "8_low_4_high"},
         protected_audio_ticks=5,
-        native_sampler="euler",
+        native_sampler=sampler,
+        guidance_mode="direction+temporal",
         schedule=schedule,
         progress=lambda step, x0, x, total: progress.append((step, total)),
     )
