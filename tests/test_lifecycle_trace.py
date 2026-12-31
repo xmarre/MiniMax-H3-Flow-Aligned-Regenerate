@@ -620,7 +620,7 @@ def test_timing_only_counts_completed_pairs():
 
     fields = {}
     lt._collect_completed(fields, [("mlp", Event(True), Event(False)), ("mlp", Event(True), Event(True))])
-    assert fields == {"mlp_ms": 3.25, "mlp_timed": 1}
+    assert fields == {"mlp_ms": 3.25, "mlp_timed": 1, "mlp_pending_events": 1}
 
 
 def test_reader_receipt_does_not_consume_inputs(tmp_path):
@@ -904,7 +904,7 @@ def test_adapter_counts_are_scoped_and_do_not_hold_outputs(tmp_path):
             module = types.SimpleNamespace(forward=True)
             out = torch.ones(3, 5)
             assert Term().add_(out) is out
-            return weakref.ref(Vdn()._apply(module, out, out))
+            return weakref.ref(Vdn()._apply(module=module, x=out, output=out))
 
     modules = {
         "comfy.samplers": types.SimpleNamespace(CFGGuider=Guider),
@@ -948,7 +948,7 @@ def test_nvml_identity_check_respects_remapped_cuda_ordinal(monkeypatch):
 
     reader._lib = types.SimpleNamespace(nvmlDeviceGetUUID=read_uuid)
     cuda = types.SimpleNamespace(
-        get_device_properties=lambda i: types.SimpleNamespace(uuid=identifier if i == 1 else "other")
+        get_device_properties=lambda i: types.SimpleNamespace(uuid="gpu-" + identifier if i == 1 else "other")
     )
     monkeypatch.setattr(lt, "_torch_cuda", lambda: cuda)
     assert reader.matches_cuda(1)

@@ -51,6 +51,7 @@ import os
 import sys
 import tempfile
 import threading
+import weakref
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
@@ -254,7 +255,8 @@ def _adapter_calls(label):
                 fields = current[1]
                 kind = label
                 if label == "vdn":
-                    module, output = args[1], args[3]
+                    module = args[1] if len(args) > 1 else kwargs["module"]
+                    output = args[3] if len(args) > 3 else kwargs["output"]
                     kind = "vdn_inplace" if result is output else "vdn_functional"
                     if "forward" in vars(module):
                         kind += "_wrapped"
@@ -283,7 +285,7 @@ def _adapter_calls(label):
     return factory
 
 
-def _component(label, tensor_index=None):
+def _component(label, tensor_index=None, *, eager=False):
     def factory(original):
         def wrapped(*args, **kwargs):
             current = _prediction.get()
@@ -292,7 +294,9 @@ def _component(label, tensor_index=None):
             _, fields, events = current
             if label == "order" and _parent_component.get() != "sparse":
                 return original(*args, **kwargs)
-            if label == "fc2" and (_parent_component.get() != "mlp" or len(args) < 3 or args[2] != "swiglu"):
+            if label == "fc2" and (
+                _parent_component.get() != "mlp" or (not eager and (len(args) < 3 or args[2] != "swiglu"))
+            ):
                 return original(*args, **kwargs)
             key = label + "_calls"
             fields[key] = fields.get(key, 0) + 1
@@ -343,6 +347,9 @@ def _component(label, tensor_index=None):
             finally:
                 if parent is not None:
                     _parent_component.reset(parent)
+            if label == "fc2" and result is NotImplemented:
+                fields[key] -= 1
+                return result
             if start_ns is not None:
                 end_ns = time.perf_counter_ns()
                 if end_ns - start_ns > fields.get("sparse_longest_host_ns", 0):
@@ -372,13 +379,18 @@ def _component(label, tensor_index=None):
 
 def _collect_completed(fields, events):
     for label, start, end, *ordinal in events:
-        with contextlib.suppress(Exception):
-            if end.query() and start.query():
-                elapsed = start.elapsed_time(end)
-                if label == "sparse" and ordinal and elapsed > fields.get("sparse_longest_gpu_ms", 0):
-                    fields.update(sparse_longest_gpu_ms=elapsed, sparse_longest_gpu_call=ordinal[0])
-                fields[label + "_ms"] = fields.get(label + "_ms", 0.0) + elapsed
-                fields[label + "_timed"] = fields.get(label + "_timed", 0) + 1
+        try:
+            if not (end.query() and start.query()):
+                fields[label + "_pending_events"] = fields.get(label + "_pending_events", 0) + 1
+                continue
+            elapsed = start.elapsed_time(end)
+        except Exception:
+            fields[label + "_event_errors"] = fields.get(label + "_event_errors", 0) + 1
+            continue
+        if label == "sparse" and ordinal and elapsed > fields.get("sparse_longest_gpu_ms", 0):
+            fields.update(sparse_longest_gpu_ms=elapsed, sparse_longest_gpu_call=ordinal[0])
+        fields[label + "_ms"] = fields.get(label + "_ms", 0.0) + elapsed
+        fields[label + "_timed"] = fields.get(label + "_timed", 0) + 1
 
 
 def host_pressure_probe() -> dict[str, int] | None:
@@ -442,11 +454,17 @@ class NvmlReader:
         lib = _load_nvml()
         if lib is None:
             raise OSError("NVML library not found")
+        shutdown = lib.nvmlShutdown
         if lib.nvmlInit_v2() != 0:
             raise OSError("nvmlInit_v2 failed")
+        self.close = weakref.finalize(self, shutdown)
         handle = ctypes.c_void_p()
-        if lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(index), ctypes.byref(handle)) != 0:
-            raise OSError(f"NVML device {index} unavailable")
+        try:
+            if lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(index), ctypes.byref(handle)) != 0 or not handle.value:
+                raise OSError(f"NVML device {index} unavailable")
+        except Exception:
+            self.close()
+            raise
         self._lib = lib
         self._handle = handle
         self.index = index
@@ -457,7 +475,7 @@ class NvmlReader:
         if self._lib.nvmlDeviceGetUUID(self._handle, name, len(name)) != 0:
             return None
         raw = str(_torch_cuda().get_device_properties(device).uuid)
-        return name.value.decode("ascii").lower() == ("GPU-" + raw.removeprefix("GPU-")).lower()
+        return name.value.decode("ascii").lower() == ("gpu-" + raw.lower().removeprefix("gpu-"))
 
     def read(self) -> tuple[int, int, int, int, int]:
         util = _NvmlUtilization()
@@ -793,7 +811,8 @@ class ComfyLifecycleHooks:
     def __init__(self, trace: LifecycleTrace, output_directory: Callable[[], Path]) -> None:
         self.trace = trace
         self._output_directory = output_directory
-        self._restore: list[tuple[Any, str, Any]] = []
+        self._lock = threading.RLock()
+        self._restore: list[tuple[Any, str, Any, Any]] = []
         self.installed: list[str] = []
         self.written: list[Path] = []
 
@@ -803,9 +822,11 @@ class ComfyLifecycleHooks:
             return
         wrapped = factory(original)
         functools.update_wrapper(wrapped, original)
+        if getattr(original, "_fuses_residual", None) is original:
+            wrapped._fuses_residual = wrapped
         wrapped.__h3_lifecycle_wrapped__ = True
         setattr(owner, attribute, wrapped)
-        self._restore.append((owner, attribute, original))
+        self._restore.append((owner, attribute, original, wrapped))
         self.installed.append(label)
 
     def _simple(self, name: str, subsystem: str, describe: Callable[..., dict[str, Any]] | None = None):
@@ -853,9 +874,18 @@ class ComfyLifecycleHooks:
         return list(self.installed)
 
     def uninstall(self) -> None:
-        for owner, attribute, original in reversed(self._restore):
-            setattr(owner, attribute, original)
-        self._restore.clear()
+        global _ACTIVE
+        with self._lock:
+            for owner, attribute, original, wrapped in reversed(self._restore):
+                if getattr(owner, attribute, None) is wrapped:
+                    setattr(owner, attribute, original)
+            self._restore.clear()
+            if _ACTIVE is self:
+                _ACTIVE = None
+        if self.trace.nvml is not None:
+            self.trace.nvml.stop()
+        self.trace.nvml_reader = None
+        self.trace.nvml = None
         with contextlib.suppress(ValueError):
             gc.callbacks.remove(self.trace.gc_callback)
         self.installed.clear()
@@ -977,7 +1007,7 @@ class ComfyLifecycleHooks:
     def _install_sampler(self, guider: Any, modules) -> None:
         trace = self.trace
 
-        preview_lock = threading.Lock()
+        preview_lock = self._lock
 
         def preview(label):
             def factory(original):
@@ -1014,11 +1044,12 @@ class ComfyLifecycleHooks:
 
         def factory(original):
             def wrapped(*args, **kwargs):
-                with contextlib.suppress(Exception):
-                    install_preview()
-                    owner = getattr(modules.get("vdn_h3.apply"), "_PostForwardLoRA", None)
-                    if owner is not None:
-                        self._replace(owner, "_apply", _adapter_calls("vdn"), "VDN post-forward adapter")
+                with preview_lock, contextlib.suppress(Exception):
+                    if getattr(guider, "sample", None) is wrapped:
+                        install_preview()
+                        owner = getattr(modules.get("vdn_h3.apply"), "_PostForwardLoRA", None)
+                        if owner is not None:
+                            self._replace(owner, "_apply", _adapter_calls("vdn"), "VDN post-forward adapter")
                 with trace.span("sampler.cfg_guider_sample", "sampler", reset_peaks=True):
                     return original(*args, **kwargs)
 
@@ -1112,7 +1143,19 @@ class ComfyLifecycleHooks:
             "spark.key_order",
         )
         self._replace(modules.get("comfy.ops"), "linear_input_act", _component("fc2", 1), "ops.linear_input_act")
-        self._replace(block, "_fused_mlp_residual", _component("mlp"), "DiTBlock._fused_mlp_residual")
+        mlp = getattr(modules.get("comfy.ldm.minimax.model"), "MLP", None)
+        if mlp is not None and hasattr(mlp, "_eager_fc2"):
+            # Measure each projection piece, including the path with wrapped linears.
+            self._replace(mlp, "forward", _component("mlp"), "MLP.forward")
+            self._replace(mlp, "_eager_fc2", _component("fc2", 1, eager=True), "MLP._eager_fc2")
+            self._replace(
+                modules.get("comfy.ops"),
+                "try_bypassed_linear_input_act",
+                _component("fc2", 1),
+                "ops.try_bypassed_linear_input_act",
+            )
+        else:
+            self._replace(block, "_fused_mlp_residual", _component("mlp"), "DiTBlock._fused_mlp_residual")
 
     def _install_execution(self, execution: Any) -> None:
         trace = self.trace
