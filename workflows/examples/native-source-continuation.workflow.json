@@ -335,7 +335,8 @@
         true,
         "native_source_carry_target_band",
         false,
-        "off"
+        "off",
+        "inherit"
       ],
       "title": "MiniMax H3 Native Source Continuation"
     },

@@ -262,6 +262,29 @@ def select_handoff_index(
     return int(candidates[int(distances.argmin())].item())
 
 
+CONTINUATION_STEPS_KEY = "h3_flow_continuation_steps_v1"
+CONTINUATION_STEPS = ("inherit", "8_low_4_high")
+
+
+def continuation_schedule(
+    sigmas: torch.Tensor, split: int, *, mode: str, min_high_steps: int
+) -> tuple[torch.Tensor, int]:
+    """Select a subset of a validated continuation schedule without moving the probe."""
+    if mode not in CONTINUATION_STEPS:
+        raise ValueError(f"unknown continuation_steps: {mode!r}")
+    if mode == "inherit":
+        return sigmas, split
+    if split != 10 or sigmas.numel() != 17 or min_high_steps > 4:
+        raise ValueError(
+            "8_low_4_high needs a 10-low/6-high split and min_high_steps <= 4. "
+            "Use continuation_steps=inherit for other schedules."
+        )
+    # Double two nonadjacent intervals per stage. Keep the first low
+    # interval, the interval into the probe and the final denoise intact.
+    indices = (0, 1, 2, 4, 5, 6, 7, 9, 10, 12, 13, 15, 16)
+    return sigmas.index_select(0, sigmas.new_tensor(indices, dtype=torch.long)), 8
+
+
 def deterministic_video_noise(
     shape: tuple[int, ...],
     *,

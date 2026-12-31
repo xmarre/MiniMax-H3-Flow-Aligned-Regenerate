@@ -727,3 +727,23 @@ def test_warping_conditional_state_changes_the_handoff_noise_realization():
         rtol=1e-10,
         atol=1e-10,
     )
+
+
+def test_continuation_schedule_is_opt_in_and_preserves_endpoints():
+    from h3_flow_regenerate.handoff import continuation_schedule
+
+    sigmas = flow_shift(torch.linspace(1, 0, 17, dtype=torch.float64), 12)
+    unchanged, index = continuation_schedule(sigmas, 10, mode="inherit", min_high_steps=2)
+    assert unchanged is sigmas and index == 10
+    shortened, index = continuation_schedule(sigmas, 10, mode="8_low_4_high", min_high_steps=2)
+    assert index == 8
+    assert torch.equal(shortened, sigmas[[0, 1, 2, 4, 5, 6, 7, 9, 10, 12, 13, 15, 16]])
+    assert shortened.dtype == sigmas.dtype and shortened.device == sigmas.device
+
+
+@pytest.mark.parametrize("size,split,minimum", [(17, 9, 2), (16, 10, 2), (17, 10, 5)])
+def test_continuation_schedule_rejects_incompatible_split(size, split, minimum):
+    from h3_flow_regenerate.handoff import continuation_schedule
+
+    with pytest.raises(ValueError, match="10-low"):
+        continuation_schedule(torch.linspace(1, 0, size), split, mode="8_low_4_high", min_high_steps=minimum)

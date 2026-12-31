@@ -7,7 +7,7 @@ import copy
 from .boundary_witness import WITNESS_DIRECTORY_OPTION
 from .comfy_compat import _put_wrapper_first, patch_flow_model
 from .guidance import GuidanceConfig
-from .handoff import ProgressiveTargetInputConfig
+from .handoff import CONTINUATION_STEPS, CONTINUATION_STEPS_KEY, ProgressiveTargetInputConfig
 from .legacy_diagnostics import retire_low_replay_controls
 from .metrics import H3FlowMetrics
 from .nodes import H3ProgressiveTargetInputHandoff, pixel_to_safe_latent
@@ -818,6 +818,17 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
                 ),
             },
         )
+        spec["optional"]["continuation_steps"] = (
+            list(CONTINUATION_STEPS),
+            {
+                "default": "inherit",
+                "tooltip": (
+                    "Continuation chunks only. inherit keeps the supplied schedule. "
+                    "8_low_4_high shortens a 10-low/6-high split to 8 low and 4 high steps. "
+                    "Keeps the same handoff sigma and probe. Can change motion, detail, the join and audio."
+                ),
+            },
+        )
         return spec
 
     def patch(
@@ -844,7 +855,10 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
         temporal_weight=0.20,
         capture_boundary_witness=False,
         continuation_forecasting="off",
+        continuation_steps="inherit",
     ):
+        if continuation_steps not in CONTINUATION_STEPS:
+            raise ValueError(f"continuation_steps must be one of {list(CONTINUATION_STEPS)}")
         if continuation_forecasting not in CONTINUATION_FORECASTING_STAGES:
             raise ValueError(f"continuation_forecasting must be one of {list(CONTINUATION_FORECASTING_STAGES)}")
         if audio_guided_overlap_mode not in ("sampler_mask_exact_timestep", "exact_mask", "sampler_mask"):
@@ -881,6 +895,9 @@ class H3NativeSourceContinuationHandoff(H3PartitionedExactPrefixDiagnosticHandof
             capture_boundary_witness=capture_boundary_witness,
         )
         transformer = dict(patched.model_options.get("transformer_options", {}))
+        transformer.pop(CONTINUATION_STEPS_KEY, None)
+        if continuation_steps != "inherit":
+            transformer[CONTINUATION_STEPS_KEY] = continuation_steps
         transformer.pop(CONTINUATION_FORECASTING_KEY, None)
         if continuation_forecasting != "off":
             transformer[CONTINUATION_FORECASTING_KEY] = continuation_forecasting

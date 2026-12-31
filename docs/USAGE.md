@@ -99,6 +99,7 @@ frame_gauge_residual_mode        = off
 provider_boundary_stabilization  = soft_support_v1
 capture_boundary_witness         = false
 continuation_forecasting         = off
+continuation_steps               = inherit
 vdn_temporal_carrier_policy      = native_grid_then_map_v1
 handoff_transfer_control         = learned_3d
 spatial_stage_control            = progressive_uniform_source
@@ -866,3 +867,11 @@ This changes attention weighting and may alter generated content. It does not
 establish that a visible boundary defect is caused by that weighting. It adds no
 model evaluations. Row anchors spanning both grids require two dense subcalls
 instead of one; their total query rows and full key domain are unchanged.
+
+### Continuation step count
+
+On **MiniMax H3 Native Source Continuation**, keep `continuation_steps=inherit` to use the original schedule. For a schedule split into 10 low and 6 high intervals, `8_low_4_high` reduces continuation work to 8 low and 4 high intervals. First chunks keep the original schedule. The shorter schedule requires a minimum high-stage count of at most four. Other splits fail before the low sampler starts.
+
+The short schedule keeps original sigma indices 0, 1, 2, 4, 5, 6, 7, 9, 10, 12, 13, 15 and 16. The exact probe and high entry both use index 10. The last denoise interval, overlap, prefix protection and attention implementation stay in place. The number of solver updates changes. Motion, fine detail, the transition and generated audio can change even at the same seed. Check later chunks too, since they inherit new generated content.
+
+Spectrum forecasting is independent. Use `continuation_forecasting=all_stages` to allow eligible low and high forecasts with Core sparse attention. The effective count depends on the sampler and attention receipts. Check the `continuation_schedule` event and actual model calls in the metrics.
