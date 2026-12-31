@@ -25,3 +25,9 @@ Spectrum fields ending in _entry are captured before prediction. Unsuffixed valu
 continuation_forecasting records an explicitly supplied Flow policy from the guider transformer options. An absent value does not establish a policy.
 
 For Spectrum, spectrum_model_aware_mode and spectrum_model_aware_active distinguish a selected mode from an active profile. spectrum_effective_tail is the configured or sampler-required minimum actual tail before stage filtering. spectrum_separate_stage_histories and spectrum_residual_experiment identify alternate history consumers. spectrum_terminal_releases and spectrum_terminal_released_bytes count terminal history retirements and their logical payload bytes within the run. Snapshots and allocator caching can keep storage alive after retirement. Compare changes between samples instead of adding these cumulative counters.
+
+### Timing consistency
+
+Prompt, guider and prediction spans record system time at both boundaries alongside the performance counter. The report flags differences larger than both 100 ms and 1% of the span. It also checks whether a single thread accumulated more CPU time than elapsed by that margin, including on earlier traces with Linux thread counters. Process CPU time can exceed elapsed time during parallel work and is excluded.
+
+System time can jump. A warning identifies inconsistent measurements and cannot identify the correct clock. Durations remain unadjusted. Compare matching span boundaries because file timestamps include idle time before execution.

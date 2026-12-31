@@ -535,6 +535,9 @@ class LifecycleTrace:
         host = subsystem in {"node", "sampler", "sampling_detail", "vae", "preview"}
         if host:
             record["host_start"] = _host_sample()
+        compare_clocks = name in {"comfy.prompt", "sampler.cfg_guider_sample", "sampling.prediction"}
+        if compare_clocks:
+            record["wall_start_ns"] = self._wall_clock()
         record["start_ns"] = self._clock()
         try:
             yield record["fields"]
@@ -544,6 +547,8 @@ class LifecycleTrace:
         finally:
             record["end_ns"] = self._clock()
             _parent_span.reset(token)
+            if compare_clocks:
+                record["wall_end_ns"] = self._wall_clock()
             if host:
                 record["host_end"] = _host_sample()
             if memory:

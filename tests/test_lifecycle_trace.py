@@ -819,3 +819,30 @@ def test_prediction_history_and_sampled_allocations(tmp_path, monkeypatch):
         assert "sparse_2_allocated" not in fields
     finally:
         hooks.uninstall()
+
+
+@pytest.mark.parametrize("offset", [-3, 0, 3])
+def test_clock_comparison_excludes_idle_time_and_keeps_elapsed(offset):
+    clock, wall = FakeClock(), FakeClock()
+    trace = lt.LifecycleTrace(clock=clock, wall_clock=wall, memory_probe=lambda: {})
+    wall.advance(90)
+    with trace.span("comfy.prompt", "prompt"):
+        clock.advance(10)
+        wall.advance(10 + offset)
+    summary = analyze_trace(trace.snapshot())
+    assert summary["wall_s"] == 10
+    assert ("Timing unreliable" in format_report(summary)) == bool(offset)
+
+
+def test_legacy_sampler_detects_thread_time_excess_only():
+    clock = FakeClock()
+    trace = lt.LifecycleTrace(clock=clock, memory_probe=lambda: {})
+    with trace.span("sampler.cfg_guider_sample", "sampler"):
+        clock.advance(100)
+    span = trace.spans[0]
+    del span["wall_start_ns"], span["wall_end_ns"]
+    span["host_start"] = {"thread_cpu_s": 3, "cpu_s": 3}
+    span["host_end"] = {"thread_cpu_s": 103, "cpu_s": 500}
+    assert not analyze_trace(trace.snapshot())["timing_warnings"]
+    span["host_end"]["thread_cpu_s"] += 5
+    assert "thread CPU exceeds elapsed time by 5.000 s" in format_report(analyze_trace(trace.snapshot()))
