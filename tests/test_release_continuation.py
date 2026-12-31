@@ -197,3 +197,25 @@ def test_unprotected_single_chunk_routes_to_ordinary_progressive_runtime(monkeyp
     assert all(a is b for a, b in zip(received[0][0], args, strict=True))
     assert received[0][1]["latent_shapes"] is shapes
     assert model_options[SOURCE_PREFIX_CARRY_KEY] is owner
+
+
+def test_continuation_schedule_is_local_to_the_patched_model(monkeypatch):
+    from h3_flow_regenerate.handoff import CONTINUATION_STEPS_KEY
+
+    inherited = {CONTINUATION_STEPS_KEY: "8_low_4_high"}
+
+    def base_patch(self, **kwargs):
+        return SimpleNamespace(model_options={"transformer_options": inherited}), Metrics()
+
+    monkeypatch.setattr(H3PartitionedExactPrefixHandoff, "patch", base_patch)
+    node = H3NativeSourceContinuationHandoff()
+    spec = node.INPUT_TYPES()
+    kwargs = {k: v[1]["default"] for k, v in spec["required"].items() if len(v) > 1}
+    kwargs.update(model=object(), trajectory=object(), learned_upscaler=object())
+    default, _ = node.patch(**kwargs)
+    assert CONTINUATION_STEPS_KEY not in default.model_options["transformer_options"]
+    assert inherited[CONTINUATION_STEPS_KEY] == "8_low_4_high"
+    short, _ = node.patch(**kwargs, continuation_steps="8_low_4_high", continuation_forecasting="all_stages")
+    assert short.model_options["transformer_options"][CONTINUATION_STEPS_KEY] == "8_low_4_high"
+    with pytest.raises(ValueError, match="continuation_steps"):
+        node.patch(**kwargs, continuation_steps="invalid")

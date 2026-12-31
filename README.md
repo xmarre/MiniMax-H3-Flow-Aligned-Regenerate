@@ -100,6 +100,7 @@ unchanged. [Native carry contract](docs/NATIVE_SOURCE_PREFIX_CARRY.md).
 | `source_prefix_projection` | `native_source_carry_target_band` |
 | `capture_boundary_witness` | `false` |
 | `continuation_forecasting` | `off` |
+| `continuation_steps` | `inherit` (optional [shorter continuation schedule](docs/USAGE.md#continuation-step-count)) |
 
 `native_source_carry_target_band` is the new-node default. The plain carry is
 the preceding chunk's reduced-grid estimate at the handoff sigma, and target-high

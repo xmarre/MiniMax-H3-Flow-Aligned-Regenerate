@@ -3929,7 +3929,7 @@ def run_partitioned_progressive(
         target_h,
         target_w,
     )
-    from .handoff import select_handoff_index
+    from .handoff import CONTINUATION_STEPS_KEY, continuation_schedule, select_handoff_index
 
     index = select_handoff_index(
         sigmas,
@@ -3937,6 +3937,16 @@ def run_partitioned_progressive(
         min_high_steps=config.min_high_steps,
         video_shift=video_shift,
     )
+    continuation_steps = transformer.get(CONTINUATION_STEPS_KEY, "inherit")
+    if continuation_steps != "inherit":
+        if not uniform_source:
+            raise ValueError("continuation_steps requires a uniform source grid")
+        sigmas, index = continuation_schedule(
+            sigmas, index, mode=continuation_steps, min_high_steps=config.min_high_steps
+        )
+        binding.metrics.event(
+            "continuation_schedule", mode=continuation_steps, low_steps=index, high_steps=len(sigmas) - 1 - index
+        )
     sigma = float(sigmas[index].item())
     low_sigmas = sigmas[: index + 1]
     high_sigmas = sigmas[index:]

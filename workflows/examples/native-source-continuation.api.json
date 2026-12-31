@@ -99,7 +99,8 @@
       "uniform_source_detail_transport": true,
       "source_prefix_projection": "native_source_carry_target_band",
       "capture_boundary_witness": false,
-      "continuation_forecasting": "off"
+      "continuation_forecasting": "off",
+      "continuation_steps": "inherit"
     },
     "class_type": "H3NativeSourceContinuationHandoff",
     "_meta": {

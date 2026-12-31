@@ -94,6 +94,8 @@ def _harness(
     protected_audio_ticks=0,
     guidance_mode="off",
     native_sampler=None,
+    schedule=None,
+    progress=None,
     residual_mode="off",
     witness_directory=None,
     frame_gauge_repair=True,
@@ -343,7 +345,7 @@ def _harness(
         import comfy.samplers
 
         sampler = comfy.samplers.ksampler(native_sampler)
-    sigmas = torch.linspace(1.0, 0.0, 9)
+    sigmas = torch.linspace(1.0, 0.0, 9) if schedule is None else schedule
     result = run_partitioned_progressive(
         executor,
         guider,
@@ -354,7 +356,7 @@ def _harness(
         sampler,
         sigmas,
         mask,
-        None,
+        progress,
         True,
         5,
         shapes,
@@ -1705,3 +1707,34 @@ def test_uniform_coupled_entry_retains_measured_residual_without_frame_gauge(mon
     original, _ = unpack_streams(run.latent_image, run.shapes)
     assert torch.equal(video[:, :, :PROTECTED_T], original[:, :, :PROTECTED_T])
     assert run.binding.active_capture is None
+
+
+@pytest.mark.parametrize("sampler", ["euler", "res_multistep"])
+def test_short_continuation_keeps_exact_streams_probe_and_progress(monkeypatch, sampler):
+    from h3_flow_regenerate.handoff import CONTINUATION_STEPS_KEY
+    from h3_flow_regenerate.sigma import flow_shift
+
+    monkeypatch.setitem(globals(), "TARGET_HW", (16, 16))
+    monkeypatch.setitem(globals(), "SOURCE_HW", (8, 8))
+    schedule = flow_shift(torch.linspace(1, 0, 17), 12)
+    original = schedule.clone()
+    progress = []
+    run = _harness(
+        monkeypatch,
+        spatial_stage_control=PARTITIONED_SPATIAL_STAGE_UNIFORM_SOURCE,
+        extra_transformer_options={CONTINUATION_STEPS_KEY: "8_low_4_high"},
+        protected_audio_ticks=5,
+        native_sampler=sampler,
+        guidance_mode="direction+temporal",
+        schedule=schedule,
+        progress=lambda step, x0, x, total: progress.append((step, total)),
+    )
+    low, probe, high = run.calls
+    assert [len(c["sigmas"]) for c in run.calls] == [9, 1, 5]
+    assert low["sigmas"][-1] == probe["sigmas"][0] == high["sigmas"][0] == original[10]
+    assert torch.equal(original, schedule)
+    assert progress == [(i, 12) for i in range(12)]
+    protected = high["mask"] == 0
+    assert torch.equal(run.result[protected], run.latent_image[protected])
+    assert torch.isfinite(run.result).all()
+    assert _events(run.metrics, "continuation_schedule") == [{"mode": "8_low_4_high", "low_steps": 8, "high_steps": 4}]
