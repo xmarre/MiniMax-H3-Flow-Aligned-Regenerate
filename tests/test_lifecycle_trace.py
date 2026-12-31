@@ -846,3 +846,31 @@ def test_legacy_sampler_detects_thread_time_excess_only():
     assert not analyze_trace(trace.snapshot())["timing_warnings"]
     span["host_end"]["thread_cpu_s"] += 5
     assert "thread CPU exceeds elapsed time by 5.000 s" in format_report(analyze_trace(trace.snapshot()))
+
+
+def test_frame_worker_spans_and_restoration(tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    class FrameWriter:
+        def _prepare_pages(self):
+            return 17
+
+        def _copy_on_stream(self):
+            return self._prepare_pages()
+
+    original = FrameWriter._copy_on_stream
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    hooks.install({"comfy.ldm.minimax.vae": types.SimpleNamespace(FrameWriter=FrameWriter)})
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(FrameWriter()._copy_on_stream).result() == 17
+        spans = {s["name"]: s for s in hooks.trace.spans}
+        worker = spans["vae.frame_copy"]
+        pages = spans["vae.prepare_pages"]
+        assert worker["thread"] == pages["thread"] != threading.get_ident()
+        assert pages["parent"] == worker["id"]
+        assert "host_start" in worker and "host_end" in pages
+    finally:
+        hooks.uninstall()
+    assert FrameWriter._copy_on_stream is original

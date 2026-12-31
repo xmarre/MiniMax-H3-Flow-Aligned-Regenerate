@@ -984,6 +984,8 @@ class ComfyLifecycleHooks:
             ("comfy.model_base", "BaseModel", "apply_model", "sampling.model"),
             ("comfy.utils", "ProgressBar", "update_absolute", "sampling.progress"),
             ("comfy.ldm.minimax.vae", "FrameWriter", "write", "vae.frame_write"),
+            ("comfy.ldm.minimax.vae", "FrameWriter", "_copy_on_stream", "vae.frame_copy"),
+            ("comfy.ldm.minimax.vae", "FrameWriter", "_prepare_pages", "vae.prepare_pages"),
         ):
             owner = getattr(modules.get(module), cls, None)
             if owner is not None and method in vars(owner):
