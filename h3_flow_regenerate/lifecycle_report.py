@@ -123,6 +123,25 @@ def _label(span: dict[str, Any] | None) -> str | None:
     return f"{fields.get('class_type', '?')}#{fields.get('node_id', '?')}"
 
 
+def _timing_warnings(spans: list[dict]) -> list[str]:
+    warnings = []
+    for span in spans:
+        if span["name"] not in {"comfy.prompt", "sampler.cfg_guider_sample", "sampling.prediction"}:
+            continue
+        elapsed = _duration(span) * _NS
+        tolerance = max(0.1, 0.01 * elapsed)
+        label = f"{span['name']} #{span['id']}"
+        if "wall_start_ns" in span and "wall_end_ns" in span:
+            delta = (span["wall_end_ns"] - span["wall_start_ns"]) * _NS - elapsed
+            if abs(delta) > tolerance:
+                warnings.append(f"{label} system clock minus performance counter {delta:+.3f} s")
+        before = (span.get("host_start") or {}).get("thread_cpu_s")
+        after = (span.get("host_end") or {}).get("thread_cpu_s")
+        if before is not None and after is not None and after - before > elapsed + tolerance:
+            warnings.append(f"{label} thread CPU exceeds elapsed time by {after - before - elapsed:.3f} s")
+    return warnings
+
+
 def analyze_trace(trace: dict[str, Any]) -> dict[str, Any]:
     if trace.get("schema") != TRACE_SCHEMA:
         raise ValueError(f"unsupported lifecycle trace schema {trace.get('schema')!r}")
@@ -329,6 +348,7 @@ def analyze_trace(trace: dict[str, Any]) -> dict[str, Any]:
     return {
         "prompt_id": trace.get("prompt_id"),
         "wall_s": _seconds(wall),
+        "timing_warnings": _timing_warnings(main),
         "dropped_spans": trace.get("dropped_spans", 0),
         "nvml_status": trace.get("nvml", {}).get("status"),
         "exclusive_by_subsystem_s": {
@@ -357,6 +377,10 @@ def format_report(summary: dict[str, Any], *, top: int = 15) -> str:
         f"Prompt wall: **{summary['wall_s']:.3f} s**; NVML: {summary.get('nvml_status')}; "
         f"dropped spans: {summary.get('dropped_spans', 0)}",
     ]
+    warnings = summary.get("timing_warnings", [])
+    if warnings:
+        lines.append(f"**Timing unreliable** — {len(warnings)} clock discrepancies. Durations are unadjusted.")
+        lines.extend(f"- {warning}" for warning in warnings[:top])
     nvml = summary.get("nvml_prompt")
     if nvml:
         lines.append(
