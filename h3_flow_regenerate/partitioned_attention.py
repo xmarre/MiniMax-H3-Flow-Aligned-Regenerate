@@ -291,7 +291,7 @@ def is_core_sparse_callable(function, qualname) -> bool:
     return source.parts[-2:] == ("comfy_extras", "nodes_sparse_attention.py")
 
 
-def partitioned_block_extra(extra, *, producer=None, block=None):
+def partitioned_block_extra(extra, *, producer=None, block=None, model_options=None):
     """Keep Core BSA's block producer from bypassing partitioned attention.
 
     Its producer projects and attends internally without the additive mask or
@@ -305,6 +305,9 @@ def partitioned_block_extra(extra, *, producer=None, block=None):
     original = extra["original_block"]
 
     def call(args):
+        if model_options is not None:
+            # Keep the host sigma local to the sparse eligibility check.
+            args = {**args, "transformer_options": model_options}
         attention = args.get("attention")
         selected = is_core_sparse_callable(attention, "make_h3_block_patch.<locals>.attention")
         if producer is not None:

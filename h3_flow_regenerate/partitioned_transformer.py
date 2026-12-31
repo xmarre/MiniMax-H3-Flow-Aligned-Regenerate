@@ -130,6 +130,59 @@ def _preprocess_chain(previous, *, native_attention=False, seen=None):
     return tuple(transforms), provider
 
 
+def _block_modulation(cached, video_start, previous, original, producer):
+    """Reuse Core's scalar runs only across direct sparse patches in this forward."""
+    segments = cached["mod_segments"]
+    # Core normally re-reads both mask vectors on the host after each
+    # replacement, because replacements may edit them. Its sparse block
+    # patch changes only attention. Respect Core's allocation-graph gate.
+    split = None
+    if (
+        producer is not None
+        and inspect.isfunction(previous)
+        and not hasattr(previous, "__wrapped__")
+        and previous.__code__.co_name == "block_patch"
+        and is_core_sparse_callable(previous, "make_h3_block_patch.<locals>.block_patch")
+        and inspect.isfunction(original)
+        and not hasattr(original, "__wrapped__")
+        and original.__module__ == "comfy.ldm.minimax.model"
+        and original.__qualname__ == "MiniMaxH3Model._run_blocks.<locals>.block_wrap"
+        and "_uniform_segments" in original.__code__.co_names
+        and "split_replaced" in original.__code__.co_freevars
+    ):
+        index = original.__code__.co_freevars.index("split_replaced")
+        if original.__closure__[index].cell_contents is True:
+            split = original.__globals__.get("_uniform_segments")
+
+    if callable(split):
+        if "scalar_runs" not in cached:
+            runs = split(segments)
+            # Highly fragmented masks can leave per-token tensors in the
+            # result. Never share those tensors with another replacement.
+            cached["scalar_runs"] = tuple(runs) if all(type(row) is int for _, _, row in runs) else None
+        if cached["scalar_runs"] is not None:
+            cached["scalar_blocks"] = cached.get("scalar_blocks", 0) + 1
+            return list(cached["scalar_runs"])
+    else:
+        # A foreign patch may edit an audio row through the original view.
+        cached.pop("scalar_runs", None)
+    return [(start, stop, row.clone() if start == video_start else row) for start, stop, row in segments]
+
+
+def _sparse_eligibility_options(cached, options):
+    """Only Core's direct block selector needs float(sigmas[0]) on the host."""
+    sigma = options.get("sigmas")
+    if cached.get("scalar_runs") is None or not torch.is_tensor(sigma) or not sigma.is_cuda or sigma.shape != (1,):
+        cached.pop("sigma_source", None)
+        cached.pop("sigma_host", None)
+        return options
+    if cached.get("sigma_source") is not sigma:
+        cached["sigma_host"] = sigma.detach().cpu()
+        cached["sigma_source"] = sigma
+        cached["sigma_reads"] = cached.get("sigma_reads", 0) + 1
+    return {**options, "sigmas": cached["sigma_host"]}
+
+
 def _equal_grid_producer_allowed(runtime, plan) -> bool:
     """Whether a full-sequence backend computes this stage without a partition mask.
 
@@ -1431,6 +1484,7 @@ def partitioned_diffusion_wrapper(
             # Core builds this table once per forward. Validate its protected
             # prefix once, rather than reading a CUDA scalar at every block.
             if cached.get("mod_source") is not args["mod_segments"]:
+                cached.pop("scalar_runs", None)
                 cached["mod_segments"] = partitioned_mod_segments(
                     args["mod_segments"],
                     plan,
@@ -1439,19 +1493,21 @@ def partitioned_diffusion_wrapper(
                 )
                 cached["mod_source"] = args["mod_segments"]
                 metrics.increment("partitioned_modulation_validations")
+            use_sol = sol_attention_selected(options)
             forwarded = dict(args)
             forwarded.update(
                 img=img,
                 layout=partitioned_layout,
                 rope_freqs=cached["rope"],
-                # Replacement patches receive their own video index tensor,
-                # matching the previous per-block expansion's write isolation.
-                mod_segments=[
-                    (start, stop, row.clone() if start == video_start else row)
-                    for start, stop, row in cached["mod_segments"]
-                ],
+                mod_segments=_block_modulation(
+                    cached,
+                    video_start,
+                    previous,
+                    extra.get("original_block"),
+                    None if use_sol else runtime.sparse_producer,
+                ),
             )
-            forwarded["transformer_options"] = _partitioned_transformer_options(
+            model_options = _partitioned_transformer_options(
                 args["transformer_options"],
                 partitioned_layout,
                 partition_contract,
@@ -1459,10 +1515,17 @@ def partitioned_diffusion_wrapper(
                 runtime=runtime,
                 block_index=layer,
             )
+            eligibility = _sparse_eligibility_options(cached, model_options)
+            forwarded["transformer_options"] = eligibility
             block_extra = (
                 extra
-                if sol_attention_selected(options)
-                else partitioned_block_extra(extra, producer=runtime.sparse_producer, block=layer)
+                if use_sol
+                else partitioned_block_extra(
+                    extra,
+                    producer=runtime.sparse_producer,
+                    block=layer,
+                    model_options=model_options if eligibility is not model_options else None,
+                )
             )
             output = previous(forwarded, block_extra) if previous else block_extra["original_block"](forwarded)
             result = output["img"]
@@ -1505,6 +1568,14 @@ def partitioned_diffusion_wrapper(
         minimax_payload=payload,
         **kwargs,
     )
+    if cached.get("scalar_blocks"):
+        metrics.increment("partitioned_scalar_modulation_blocks", cached["scalar_blocks"])
+        metrics.event(
+            "partitioned_scalar_modulation",
+            stage=options.get("h3_flow_stage"),
+            blocks=cached["scalar_blocks"],
+            sigma_host_reads=cached.get("sigma_reads", 0),
+        )
     video = output[0].clone()
     video[:, :, : owner.prefix_t] = 0
     if band is not None:
