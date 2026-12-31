@@ -138,6 +138,8 @@ def _sample_component_memory(cuda, fields, prefix):
     for name, read in (
         ("allocated", lambda: cuda.memory_allocated()),
         ("reserved", lambda: cuda.memory_reserved()),
+        ("active", lambda: cuda.memory_stats()["active_bytes.all.current"]),
+        ("retries", lambda: cuda.memory_stats()["num_alloc_retries"]),
         ("inactive_split_bytes", lambda: cuda.memory_stats()["inactive_split_bytes.all.current"]),
         ("driver_free", lambda: cuda.mem_get_info()[0]),
     ):
@@ -236,6 +238,48 @@ def _sample_chunks(factory, device_tensor):
     return chunks
 
 
+def _adapter_calls(label):
+    """Count completed operations without installing observers on Linear modules."""
+
+    def factory(original):
+        def wrapped(*args, **kwargs):
+            result = original(*args, **kwargs)
+            current = _prediction.get()
+            if current is None or current[0] != threading.get_ident():
+                return result
+            with contextlib.suppress(Exception):
+                fields = current[1]
+                kind = label
+                if label == "vdn":
+                    module, output = args[1], args[3]
+                    kind = "vdn_inplace" if result is output else "vdn_functional"
+                    if "forward" in vars(module):
+                        kind += "_wrapped"
+                shape = tuple(result.shape)
+                if not shape or any(type(n) is not int for n in shape):
+                    return result
+                key = f"{kind}/{shape[-1]}/{result.dtype}"
+                groups = fields.setdefault("adapter_calls", {})
+                if key in groups or len(groups) < 48:
+                    group = groups.setdefault(key, {"calls": 0, "max_bytes": 0})
+                    group["calls"] += 1
+                    size = result.numel() * result.element_size()
+                    if size > group["max_bytes"]:
+                        group.update(max_bytes=size, shape=list(shape))
+                    if label != "vdn":
+                        scale = getattr(args[0], "scale" if label == "low_rank" else "multiplier", None)
+                        if type(scale) in (float, int):
+                            group["min_scale"] = min(group.get("min_scale", scale), scale)
+                            group["max_scale"] = max(group.get("max_scale", scale), scale)
+                else:
+                    fields["adapter_overflow_calls"] = fields.get("adapter_overflow_calls", 0) + 1
+            return result
+
+        return wrapped
+
+    return factory
+
+
 def _component(label, tensor_index=None):
     def factory(original):
         def wrapped(*args, **kwargs):
@@ -283,6 +327,7 @@ def _component(label, tensor_index=None):
                         end = cuda.Event(enable_timing=True)
                         start.record(stream)
                         timing = (stream, start, end)
+            start_ns = time.perf_counter_ns() if label == "sparse" and cuda is not None else None
             parent = None
             if label in ("sparse", "mlp"):
                 parent = _parent_component.set(label if fields[key] in _SAMPLE_CALLS else None)
@@ -295,12 +340,24 @@ def _component(label, tensor_index=None):
             finally:
                 if parent is not None:
                     _parent_component.reset(parent)
+            if start_ns is not None:
+                end_ns = time.perf_counter_ns()
+                if end_ns - start_ns > fields.get("sparse_longest_host_ns", 0):
+                    fields.update(
+                        sparse_longest_host_ns=end_ns - start_ns,
+                        sparse_longest_call=fields[key],
+                        sparse_longest_start_ns=start_ns,
+                        sparse_longest_end_ns=end_ns,
+                    )
+                if fields[key] in _SAMPLE_CALLS:
+                    fields[f"sparse_{fields[key]}_start_ns"] = start_ns
+                    fields[f"sparse_{fields[key]}_end_ns"] = end_ns
             if timing is not None:
                 with contextlib.suppress(Exception):
                     stream, start, end = timing
                     end.record(stream)
                     if len(events) < 256:
-                        events.append((label, start, end))
+                        events.append((label, start, end, fields[key]))
                         if detail:
                             fields["detail_pairs"] = fields.get("detail_pairs", 0) + 1
             return result
@@ -311,10 +368,12 @@ def _component(label, tensor_index=None):
 
 
 def _collect_completed(fields, events):
-    for label, start, end in events:
+    for label, start, end, *ordinal in events:
         with contextlib.suppress(Exception):
             if end.query() and start.query():
                 elapsed = start.elapsed_time(end)
+                if label == "sparse" and ordinal and elapsed > fields.get("sparse_longest_gpu_ms", 0):
+                    fields.update(sparse_longest_gpu_ms=elapsed, sparse_longest_gpu_call=ordinal[0])
                 fields[label + "_ms"] = fields.get(label + "_ms", 0.0) + elapsed
                 fields[label + "_timed"] = fields.get(label + "_timed", 0) + 1
 
@@ -945,6 +1004,9 @@ class ComfyLifecycleHooks:
             def wrapped(*args, **kwargs):
                 with contextlib.suppress(Exception):
                     install_preview()
+                    owner = getattr(modules.get("vdn_h3.apply"), "_PostForwardLoRA", None)
+                    if owner is not None:
+                        self._replace(owner, "_apply", _adapter_calls("vdn"), "VDN post-forward adapter")
                 with trace.span("sampler.cfg_guider_sample", "sampler", reset_peaks=True):
                     return original(*args, **kwargs)
 
@@ -958,7 +1020,7 @@ class ComfyLifecycleHooks:
         def detail(label):
             def factory(original):
                 def wrapped(*args, **kwargs):
-                    with trace.span(label, "sampling_detail", memory=False) as fields:
+                    with trace.span(label, "sampling_detail", memory=label == "sampling.model") as fields:
                         if label != "sampling.prediction":
                             return original(*args, **kwargs)
                         memory = modules.get("comfy.memory_management")
@@ -1014,6 +1076,14 @@ class ComfyLifecycleHooks:
             return wrapped
 
         self._replace(modules.get("comfy.file_weights"), "weight_reader", reader_factory, "weights.reader")
+        for name, cls, method, label in (
+            ("comfy.weight_adapter.bypass", "LowRank", "add_", "low_rank"),
+            ("comfy.weight_adapter.lora", "LoRAAdapter", "h", "lora"),
+            ("comfy.weight_adapter.lokr", "LoKrAdapter", "h", "lokr"),
+        ):
+            owner = getattr(modules.get(name), cls, None)
+            if owner is not None and method in vars(owner):
+                self._replace(owner, method, _adapter_calls(label), f"{cls}.{method}")
         kitchen = modules.get("comfy_kitchen")
         block = getattr(modules.get("comfy.ldm.minimax.model"), "DiTBlock", None)
         self._replace(kitchen, "sol_attn_chunked", _component("sparse"), "sol_attn_chunked")

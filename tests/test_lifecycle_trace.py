@@ -879,3 +879,59 @@ def test_frame_worker_spans_and_restoration(tmp_path):
     finally:
         hooks.uninstall()
     assert FrameWriter._copy_on_stream is original
+
+
+def test_adapter_counts_are_scoped_and_do_not_hold_outputs(tmp_path):
+    import weakref
+
+    import torch
+
+    class Term:
+        scale = -0.5
+
+        def add_(self, output):
+            return output
+
+    class Vdn:
+        def _apply(self, module, x, output):
+            return output.clone()
+
+    class Guider:
+        def sample(self):
+            return self.outer_predict_noise()
+
+        def outer_predict_noise(self):
+            module = types.SimpleNamespace(forward=True)
+            out = torch.ones(3, 5)
+            assert Term().add_(out) is out
+            return weakref.ref(Vdn()._apply(module, out, out))
+
+    modules = {
+        "comfy.samplers": types.SimpleNamespace(CFGGuider=Guider),
+        "comfy.weight_adapter.bypass": types.SimpleNamespace(LowRank=Term),
+    }
+    hooks = lt.ComfyLifecycleHooks(lt.LifecycleTrace(), lambda: tmp_path)
+    original = Term.add_, Vdn._apply
+    hooks.install(modules)
+    modules["vdn_h3.apply"] = types.SimpleNamespace(_PostForwardLoRA=Vdn)
+    try:
+        for _ in range(2):
+            assert Guider().sample()() is None
+        predictions = [s for s in hooks.trace.spans if s["name"] == "sampling.prediction"]
+        assert len(predictions) == 2
+        for span in predictions:
+            groups = span["fields"]["adapter_calls"]
+            assert groups["low_rank/5/torch.float32"]["min_scale"] == -0.5
+            assert groups["vdn_functional_wrapped/5/torch.float32"] == {"calls": 1, "max_bytes": 60, "shape": [3, 5]}
+    finally:
+        hooks.uninstall()
+    assert (Term.add_, Vdn._apply) == original
+
+
+def test_slowest_completed_sparse_event_keeps_original_ordinal():
+    event = types.SimpleNamespace(query=lambda: True, elapsed_time=lambda end: end.elapsed)
+    first = types.SimpleNamespace(query=lambda: False, elapsed=88)
+    second = types.SimpleNamespace(query=lambda: True, elapsed=23)
+    fields = {}
+    lt._collect_completed(fields, [("sparse", event, first, 1), ("sparse", event, second, 2)])
+    assert fields["sparse_longest_gpu_call"] == 2 and fields["sparse_longest_gpu_ms"] == 23
