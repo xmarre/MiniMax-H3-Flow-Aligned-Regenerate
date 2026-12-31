@@ -1,3 +1,9 @@
+## Unreleased
+
+Opt-in lifecycle traces now record model-call allocator snapshots, sampled sparse and MLP entry allocations and Spectrum history devices, sizes and replay counters at prediction entry and return. Optional Spectrum counters include model-aware settings, tail protection and terminal history release. Existing stage peak intervals are unchanged.
+Lifecycle reports flag inconsistent elapsed times using paired clock readings and available thread CPU counters.
+Prediction receipts include observed adapter operations, sparse call latency and a CUDA-to-NVML identity check when available.
+
 # MiniMax H3 Flow-Aligned Regenerate v0.3.15
 
 ## Preserve completed samples when audio diagnostics are inapplicable
