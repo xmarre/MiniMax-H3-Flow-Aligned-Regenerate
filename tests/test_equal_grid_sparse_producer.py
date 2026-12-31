@@ -191,13 +191,11 @@ def test_continuation_keeps_the_producer_only_on_equal_grids(monkeypatch, spatia
 
 
 def test_direct_sparse_blocks_reuse_only_scalar_modulation(monkeypatch):
-    from h3_flow_regenerate.metrics import H3FlowMetrics
     from h3_flow_regenerate.partitioned_transformer import _block_modulation
 
     bsa = _bsa(monkeypatch)
     direct = bsa.make_h3_block_patch(SimpleNamespace(attn=None), 0, _Patch())
     producer = EqualGridSparseProducer()
-    metrics = H3FlowMetrics()
     audio = torch.tensor([2, 5])
     video = torch.tensor([0, 0, 3, 3])
     cache = {"mod_segments": [(0, 2, audio), (2, 6, video)]}
@@ -218,23 +216,23 @@ def test_direct_sparse_blocks_reuse_only_scalar_modulation(monkeypatch):
     monkeypatch.setitem(globals(), "_uniform_segments", split)
     original = core(True)
     for _ in range(50):
-        runs = _block_modulation(cache, 2, direct, original, producer, metrics)
+        runs = _block_modulation(cache, 2, direct, original, producer)
         assert [r for _, _, r in runs] == [2, 5, 0, 0, 3, 3]
         runs.clear()
     assert len(scans) == 1
-    assert metrics.counters["partitioned_scalar_modulation_blocks"] == 50
+    assert cache["scalar_blocks"] == 50
 
     for patch, callback, owner in (
         (None, original, producer),
         (direct, core(False), producer),
         (direct, original, None),
     ):
-        rows = _block_modulation(cache, 2, patch, callback, owner, metrics)
+        rows = _block_modulation(cache, 2, patch, callback, owner)
         assert "scalar_runs" not in cache
         rows[-1][2].fill_(9)
         assert video.tolist() == [0, 0, 3, 3]
     audio[0] = 8
-    assert _block_modulation(cache, 2, direct, original, producer, metrics)[0][2] == 8
+    assert _block_modulation(cache, 2, direct, original, producer)[0][2] == 8
     assert len(scans) == 2
 
 
@@ -289,8 +287,8 @@ def test_core_split_runs_match_original_continuation(monkeypatch):
     scans.clear()
     modulation = transform._block_modulation
 
-    def uncached(cache, start, previous, original, producer, metrics):
-        return modulation(cache, start, previous, original, None, metrics)
+    def uncached(cache, start, previous, original, producer):
+        return modulation(cache, start, previous, original, None)
 
     monkeypatch.setattr(transform, "_block_modulation", uncached)
     baseline = fixture._harness(monkeypatch, **options)
@@ -299,3 +297,32 @@ def test_core_split_runs_match_original_continuation(monkeypatch):
     for a, b in zip(optimized.calls, baseline.calls, strict=True):
         assert torch.equal(a["sigmas"], b["sigmas"])
         assert torch.equal(a["mask"], b["mask"])
+
+
+def test_sparse_eligibility_snapshot_is_forward_local_and_never_reaches_model():
+    from h3_flow_regenerate.partitioned_transformer import _sparse_eligibility_options
+
+    class DeviceSigma(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+        def cpu(self):
+            return self.as_subclass(torch.Tensor).clone()
+
+    source = DeviceSigma([0.75])
+    options = {"sigmas": source}
+    cache = {"scalar_runs": ((0, 3, 0),)}
+    for _ in range(50):
+        selection = _sparse_eligibility_options(cache, options)
+        assert selection["sigmas"] is not source
+        assert float(selection["sigmas"][0]) == 0.75
+        wrapped = partitioned_block_extra({"original_block": lambda args: args}, model_options=options)
+        assert wrapped["original_block"]({"transformer_options": selection})["transformer_options"] is options
+    assert cache["sigma_reads"] == 1
+    changed = {"sigmas": DeviceSigma([0.5])}
+    assert float(_sparse_eligibility_options(cache, changed)["sigmas"][0]) == 0.5
+    assert cache["sigma_reads"] == 2
+    cache.clear()
+    assert _sparse_eligibility_options(cache, options) is options
+    assert options["sigmas"] is source
