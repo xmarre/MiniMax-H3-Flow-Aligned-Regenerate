@@ -94,7 +94,63 @@ def _torch_cuda():
     return cuda
 
 
-def cuda_memory_probe() -> dict[str, Any] | None:
+def _spectrum_snapshot(fields, args, suffix=""):
+    """Read each optional counter independently. Never store runtime or tensor objects."""
+    with contextlib.suppress(Exception):
+        mode = args[0].model_options["transformer_options"]["h3_flow_continuation_forecasting_v1"]
+        if isinstance(mode, str):
+            fields[f"continuation_forecasting{suffix}"] = mode
+    try:
+        runtime = args[0].model_options["spectrum_h3_binding"].runtime
+    except Exception:
+        return
+    for name, read in (
+        ("history_bytes", lambda: int(runtime.prediction_history_tensor_bytes)),
+        ("model_aware_mode", lambda: runtime.config.model_aware_mode),
+        ("model_aware_active", lambda: bool(runtime._model_aware_enabled())),
+        ("separate_stage_histories", lambda: bool(runtime._run.separate_stage_histories)),
+        ("residual_experiment", lambda: bool(runtime._residual_experiment_enabled())),
+        ("effective_tail", lambda: max(runtime.config.tail_actual_steps, runtime._run.min_tail_actual_steps)),
+        ("terminal_releases", lambda: int(runtime.stats.terminal_history_releases)),
+        ("terminal_released_bytes", lambda: int(runtime.stats.terminal_history_released_bytes)),
+        ("history_points", lambda: int(runtime.prediction_history_length)),
+        ("history_device", lambda: runtime.prediction_history_device),
+        ("history_storage", lambda: runtime.config.history_storage),
+        ("offline_smoothing_replay", lambda: runtime.config.offline_smoothing_replay),
+        ("offline_phase", lambda: runtime.offline_phase),
+        ("opaque_points", lambda: int(runtime._backend_history.opaque_points)),
+        ("backend_opaque_actual_calls", lambda: int(runtime.stats.backend_opaque_actual_calls)),
+        (
+            "offline_archive_bytes",
+            lambda: int(runtime.offline_archive.tensor_bytes) if runtime.offline_archive is not None else 0,
+        ),
+        ("offline_archive_storage", lambda: runtime.offline_archive.history_storage),
+    ):
+        with contextlib.suppress(Exception):
+            value = read()
+            if name == "history_device" and value is not None:
+                value = str(value)
+            if value is None or isinstance(value, (str, bool, int)):
+                fields[f"spectrum_{name}{suffix}"] = value
+
+
+def _sample_component_memory(cuda, fields, prefix):
+    stats = {}
+    with contextlib.suppress(Exception):
+        stats = cuda.memory_stats()
+    for name, read in (
+        ("allocated", lambda: cuda.memory_allocated()),
+        ("reserved", lambda: cuda.memory_reserved()),
+        ("active", lambda: stats["active_bytes.all.current"]),
+        ("retries", lambda: stats["num_alloc_retries"]),
+        ("inactive_split_bytes", lambda: stats["inactive_split_bytes.all.current"]),
+        ("driver_free", lambda: cuda.mem_get_info()[0]),
+    ):
+        with contextlib.suppress(Exception):
+            fields[f"{prefix}_{name}"] = int(read())
+
+
+def cuda_memory_probe(*, detailed: bool = False) -> dict[str, Any] | None:
     """Return allocator and driver memory without initializing or synchronizing CUDA."""
     cuda = _torch_cuda()
     if cuda is None:
@@ -115,6 +171,19 @@ def cuda_memory_probe() -> dict[str, Any] | None:
         probe["driver_error"] = type(exc).__name__
     with contextlib.suppress(Exception):
         probe["stream_idle"] = bool(cuda.current_stream().query())
+    if not detailed:
+        return probe
+    with contextlib.suppress(Exception):
+        stats = cuda.memory_stats()
+        for key in (
+            "num_alloc_retries",
+            "num_ooms",
+            "inactive_split_bytes.all.current",
+            "active_bytes.all.current",
+            "num_sync_all_streams",
+        ):
+            if key in stats:
+                probe[key] = int(stats[key])
     return probe
 
 
@@ -154,6 +223,12 @@ _prediction = contextvars.ContextVar("h3_prediction", default=None)
 
 
 _SAMPLE_CALLS = (1, 25, 50)
+# Detail pairs cannot displace the enclosing component timings.
+_MAX_DETAIL_PAIRS = 150
+_MAX_EVENT_PAIRS = 384
+_MLP_COMPONENTS = ("mlp", "mlp_forward")
+_NESTING_COMPONENTS = ("sparse", *_MLP_COMPONENTS)
+# (label, sampled) of the enclosing component.
 _parent_component = contextvars.ContextVar("h3_component", default=None)
 
 
@@ -172,17 +247,70 @@ def _sample_chunks(factory, device_tensor):
     return chunks
 
 
-def _component(label, tensor_index=None):
+def _adapter_calls(label):
+    """Count completed operations without installing observers on Linear modules."""
+
     def factory(original):
         def wrapped(*args, **kwargs):
+            result = original(*args, **kwargs)
             current = _prediction.get()
             if current is None or current[0] != threading.get_ident():
-                return original(*args, **kwargs)
-            _, fields, events = current
-            if label == "order" and _parent_component.get() != "sparse":
-                return original(*args, **kwargs)
-            if label == "fc2" and (_parent_component.get() != "mlp" or len(args) < 3 or args[2] != "swiglu"):
-                return original(*args, **kwargs)
+                return result
+            with contextlib.suppress(Exception):
+                fields = current[1]
+                kind = label
+                if label == "vdn":
+                    bound = _bound_arguments(original, args, kwargs)
+                    kind = "vdn_inplace" if result is bound["output"] else "vdn_functional"
+                    if "forward" in vars(bound["module"]):
+                        kind += "_wrapped"
+                shape = tuple(result.shape)
+                if not shape or any(type(n) is not int for n in shape):
+                    return result
+                key = f"{kind}/{shape[-1]}/{result.dtype}"
+                groups = fields.setdefault("adapter_calls", {})
+                if key in groups or len(groups) < 48:
+                    group = groups.setdefault(key, {"calls": 0, "max_bytes": 0})
+                    group["calls"] += 1
+                    size = result.numel() * result.element_size()
+                    if size > group["max_bytes"]:
+                        group.update(max_bytes=size, shape=list(shape))
+                    if label != "vdn":
+                        scale = getattr(args[0], "scale" if label == "low_rank" else "multiplier", None)
+                        if type(scale) in (float, int):
+                            group["min_scale"] = min(group.get("min_scale", scale), scale)
+                            group["max_scale"] = max(group.get("max_scale", scale), scale)
+                else:
+                    fields["adapter_overflow_calls"] = fields.get("adapter_overflow_calls", 0) + 1
+            return result
+
+        return wrapped
+
+    return factory
+
+
+def _component(label, tensor_index=None):
+    def factory(original):
+        def observes(args):
+            current = _prediction.get()
+            if current is None or current[0] != threading.get_ident():
+                return False
+            parent, sampled = _parent_component.get() or (None, False)
+            if label == "order":
+                return sampled and parent == "sparse"
+            if label == "fc2":
+                return sampled and parent in _MLP_COMPONENTS and len(args) >= 3 and args[2] == "swiglu"
+            # The fused residual already covers the MLP calls inside it.
+            return label != "mlp_forward" or parent != "mlp"
+
+        def wrapped(*args, **kwargs):
+            # The callee can release its inputs early. Popping the arguments
+            # leaves no reference in this frame during the call.
+            held = [args]
+            if not observes(args):
+                del args
+                return original(*held.pop(), **kwargs)
+            _, fields, events = _prediction.get()
             key = label + "_calls"
             fields[key] = fields.get(key, 0) + 1
             if label == "sparse" and len(args) == 5 and "kmean" in kwargs and kwargs["kmean"] is None:
@@ -194,14 +322,18 @@ def _component(label, tensor_index=None):
                 and callable(args[0])
                 and "key_order_from" in kwargs
             ):
-                args = (_sample_chunks(args[0], args[3]), *args[1:])
+                held = [(_sample_chunks(args[0], args[3]), *args[1:])]
             timing = None
             cuda = _torch_cuda()
+            if cuda is not None and label in _NESTING_COMPONENTS and fields[key] in _SAMPLE_CALLS:
+                with contextlib.suppress(Exception):
+                    if not cuda.is_current_stream_capturing():
+                        _sample_component_memory(cuda, fields, f"{label}_{fields[key]}")
             detail = label in ("qkv", "order", "fc2")
             if (
                 cuda is not None
-                and len(events) < 255 + int(not detail)
-                and (not detail or fields.get("detail_pairs", 0) < 150)
+                and len(events) < _MAX_EVENT_PAIRS - int(detail)
+                and (not detail or fields.get("detail_pairs", 0) < _MAX_DETAIL_PAIRS)
             ):
                 with contextlib.suppress(Exception):
                     tensor = args[tensor_index if tensor_index is not None else (3 if label == "sparse" else 1)]
@@ -215,11 +347,14 @@ def _component(label, tensor_index=None):
                         end = cuda.Event(enable_timing=True)
                         start.record(stream)
                         timing = (stream, start, end)
+            tensor = None
+            start_ns = time.perf_counter_ns() if label == "sparse" and cuda is not None else None
             parent = None
-            if label in ("sparse", "mlp"):
-                parent = _parent_component.set(label if fields[key] in _SAMPLE_CALLS else None)
+            if label in _NESTING_COMPONENTS:
+                parent = _parent_component.set((label, fields[key] in _SAMPLE_CALLS))
+            del args
             try:
-                result = original(*args, **kwargs)
+                result = original(*held.pop(), **kwargs)
             except StopIteration:
                 if label == "qkv":
                     fields[key] -= 1
@@ -227,12 +362,24 @@ def _component(label, tensor_index=None):
             finally:
                 if parent is not None:
                     _parent_component.reset(parent)
+            if start_ns is not None:
+                end_ns = time.perf_counter_ns()
+                if end_ns - start_ns > fields.get("sparse_longest_host_ns", 0):
+                    fields.update(
+                        sparse_longest_host_ns=end_ns - start_ns,
+                        sparse_longest_call=fields[key],
+                        sparse_longest_start_ns=start_ns,
+                        sparse_longest_end_ns=end_ns,
+                    )
+                if fields[key] in _SAMPLE_CALLS:
+                    fields[f"sparse_{fields[key]}_start_ns"] = start_ns
+                    fields[f"sparse_{fields[key]}_end_ns"] = end_ns
             if timing is not None:
                 with contextlib.suppress(Exception):
                     stream, start, end = timing
                     end.record(stream)
-                    if len(events) < 256:
-                        events.append((label, start, end))
+                    if len(events) < _MAX_EVENT_PAIRS:
+                        events.append((label, start, end, fields[key]))
                         if detail:
                             fields["detail_pairs"] = fields.get("detail_pairs", 0) + 1
             return result
@@ -243,12 +390,26 @@ def _component(label, tensor_index=None):
 
 
 def _collect_completed(fields, events):
-    for label, start, end in events:
-        with contextlib.suppress(Exception):
-            if end.query() and start.query():
-                elapsed = start.elapsed_time(end)
-                fields[label + "_ms"] = fields.get(label + "_ms", 0.0) + elapsed
-                fields[label + "_timed"] = fields.get(label + "_timed", 0) + 1
+    """Add completed intervals to the fields. Return the pairs that are still pending."""
+    pending = []
+    for label in {event[0] for event in events}:
+        fields.pop(label + "_pending", None)
+    for event in events:
+        label, start, end, *ordinal = event
+        try:
+            if not (end.query() and start.query()):
+                pending.append(event)
+                fields[label + "_pending"] = fields.get(label + "_pending", 0) + 1
+                continue
+            elapsed = start.elapsed_time(end)
+        except Exception:
+            fields[label + "_event_errors"] = fields.get(label + "_event_errors", 0) + 1
+            continue
+        if label == "sparse" and ordinal and elapsed > fields.get("sparse_longest_gpu_ms", 0):
+            fields.update(sparse_longest_gpu_ms=elapsed, sparse_longest_gpu_call=ordinal[0])
+        fields[label + "_ms"] = fields.get(label + "_ms", 0.0) + elapsed
+        fields[label + "_timed"] = fields.get(label + "_timed", 0) + 1
+    return pending
 
 
 def host_pressure_probe() -> dict[str, int] | None:
@@ -314,12 +475,27 @@ class NvmlReader:
             raise OSError("NVML library not found")
         if lib.nvmlInit_v2() != 0:
             raise OSError("nvmlInit_v2 failed")
+        self._lib = lib
         handle = ctypes.c_void_p()
         if lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(index), ctypes.byref(handle)) != 0:
+            self.close()
             raise OSError(f"NVML device {index} unavailable")
-        self._lib = lib
         self._handle = handle
         self.index = index
+
+    def close(self) -> None:
+        """Release this reader's NVML reference. The reader must not be used afterwards."""
+        lib, self._lib = self._lib, None
+        if lib is not None:
+            lib.nvmlShutdown()
+
+    def matches_cuda(self, device):
+        """Compare full identifiers without writing device UUIDs into the trace."""
+        name = ctypes.create_string_buffer(96)
+        if self._lib.nvmlDeviceGetUUID(self._handle, name, len(name)) != 0:
+            return None
+        raw = str(_torch_cuda().get_device_properties(device).uuid).lower()
+        return name.value.decode("ascii").lower().removeprefix("gpu-") == raw.removeprefix("gpu-")
 
     def read(self) -> tuple[int, int, int, int, int]:
         util = _NvmlUtilization()
@@ -364,10 +540,12 @@ class NvmlSampler:
     def start(self) -> None:
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """Stop sampling. Return whether the thread has finished."""
         self._stop.set()
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        return not self._thread.is_alive()
 
     def sample_once(self) -> None:
         try:
@@ -421,6 +599,7 @@ class LifecycleTrace:
         self._gc_started: dict[int, int] = {}
         self.nvml: NvmlSampler | None = None
         self.nvml_status = "disabled"
+        self.nvml_reader = None
         self._reset_buffer()
 
     def _reset_buffer(self) -> None:
@@ -467,6 +646,9 @@ class LifecycleTrace:
         host = subsystem in {"node", "sampler", "sampling_detail", "vae", "preview"}
         if host:
             record["host_start"] = _host_sample()
+        compare_clocks = name in {"comfy.prompt", "sampler.cfg_guider_sample", "sampling.prediction"}
+        if compare_clocks:
+            record["wall_start_ns"] = self._wall_clock()
         record["start_ns"] = self._clock()
         try:
             yield record["fields"]
@@ -476,6 +658,8 @@ class LifecycleTrace:
         finally:
             record["end_ns"] = self._clock()
             _parent_span.reset(token)
+            if compare_clocks:
+                record["wall_end_ns"] = self._wall_clock()
             if host:
                 record["host_end"] = _host_sample()
             if memory:
@@ -505,13 +689,15 @@ class LifecycleTrace:
             "instant": True,
         }
         if memory:
-            record["memory_end"] = self._safe_probe()
+            record["memory_end"] = self._safe_probe(detailed=subsystem == "flow_metrics")
         if reset_peaks and self.stage_peaks:
             record["peaks_reset"] = bool(self._reset_peaks())
         self._append(record)
 
-    def _safe_probe(self) -> dict[str, Any] | None:
+    def _safe_probe(self, *, detailed: bool = False) -> dict[str, Any] | None:
         try:
+            if detailed and self._memory_probe is cuda_memory_probe:
+                return cuda_memory_probe(detailed=True)
             return self._memory_probe()
         except Exception as exc:
             return {"probe_error": type(exc).__name__}
@@ -650,6 +836,15 @@ class ComfyLifecycleHooks:
         self._restore: list[tuple[Any, str, Any]] = []
         self.installed: list[str] = []
         self.written: list[Path] = []
+        # Component timings that were incomplete when their prediction returned.
+        self._pending_lock = threading.Lock()
+        self._pending: list[tuple[dict[str, Any], list]] = []
+
+    def _collect(self, fields=None, events=()) -> None:
+        """Query outstanding component timings without waiting for them."""
+        with self._pending_lock:
+            outstanding = [*self._pending, (fields, events)] if events else self._pending
+            self._pending = [(f, left) for f, e in outstanding if (left := _collect_completed(f, e))]
 
     def _replace(self, owner: Any, attribute: str, factory: Callable[[Callable], Callable], label: str) -> None:
         original = getattr(owner, attribute, None)
@@ -657,6 +852,9 @@ class ComfyLifecycleHooks:
             return
         wrapped = factory(original)
         functools.update_wrapper(wrapped, original)
+        if getattr(original, "_fuses_residual", None) is original:
+            # Core compares this marker with the installed method.
+            wrapped._fuses_residual = wrapped
         wrapped.__h3_lifecycle_wrapped__ = True
         setattr(owner, attribute, wrapped)
         self._restore.append((owner, attribute, original))
@@ -831,7 +1029,7 @@ class ComfyLifecycleHooks:
     def _install_sampler(self, guider: Any, modules) -> None:
         trace = self.trace
 
-        preview_lock = threading.Lock()
+        late_lock = threading.Lock()
 
         def preview(label):
             def factory(original):
@@ -857,19 +1055,25 @@ class ComfyLifecycleHooks:
             if node is None:
                 return
             owner = modules.get(node.__module__)
-            with preview_lock:
-                for method, label in (
-                    ("_tiny_vae_decode_frames", "preview.decode"),
-                    ("_frames_to_arrays", "preview.resize"),
-                    ("_encode_mp4", "preview.mp4"),
-                    ("_encode_animated_webp", "preview.webp"),
-                ):
-                    self._replace(owner, method, preview(label), label)
+            for method, label in (
+                ("_tiny_vae_decode_frames", "preview.decode"),
+                ("_frames_to_arrays", "preview.resize"),
+                ("_encode_mp4", "preview.mp4"),
+                ("_encode_animated_webp", "preview.webp"),
+            ):
+                self._replace(owner, method, preview(label), label)
+
+        def install_vdn():
+            owner = getattr(modules.get("vdn_h3.apply"), "_PostForwardLoRA", None)
+            if owner is not None:
+                self._replace(owner, "_apply", _adapter_calls("vdn"), "VDN post-forward adapter")
 
         def factory(original):
             def wrapped(*args, **kwargs):
-                with contextlib.suppress(Exception):
-                    install_preview()
+                with late_lock:
+                    for install in (install_preview, install_vdn):
+                        with contextlib.suppress(Exception):
+                            install()
                 with trace.span("sampler.cfg_guider_sample", "sampler", reset_peaks=True):
                     return original(*args, **kwargs)
 
@@ -883,19 +1087,27 @@ class ComfyLifecycleHooks:
         def detail(label):
             def factory(original):
                 def wrapped(*args, **kwargs):
-                    with trace.span(label, "sampling_detail", memory=False) as fields:
+                    with trace.span(label, "sampling_detail", memory=label == "sampling.model") as fields:
                         if label != "sampling.prediction":
                             return original(*args, **kwargs)
                         memory = modules.get("comfy.memory_management")
                         if memory is not None:
                             fields["aimdo_enabled"] = getattr(memory, "aimdo_enabled", None)
+                        if trace.nvml_reader is not None:
+                            with contextlib.suppress(Exception):
+                                device = _torch_cuda().current_device()
+                                fields["cuda_device"] = device
+                                fields["nvml_index"] = trace.nvml_reader.index
+                                fields["nvml_matches_cuda"] = trace.nvml_reader.matches_cuda(device)
                         events = []
+                        _spectrum_snapshot(fields, args, "_entry")
                         token = _prediction.set((threading.get_ident(), fields, events))
                         try:
                             return original(*args, **kwargs)
                         finally:
                             _prediction.reset(token)
-                            _collect_completed(fields, events)
+                            self._collect(fields, events)
+                            _spectrum_snapshot(fields, args)
 
                 return wrapped
 
@@ -907,6 +1119,8 @@ class ComfyLifecycleHooks:
             ("comfy.model_base", "BaseModel", "apply_model", "sampling.model"),
             ("comfy.utils", "ProgressBar", "update_absolute", "sampling.progress"),
             ("comfy.ldm.minimax.vae", "FrameWriter", "write", "vae.frame_write"),
+            ("comfy.ldm.minimax.vae", "FrameWriter", "_copy_on_stream", "vae.frame_copy"),
+            ("comfy.ldm.minimax.vae", "FrameWriter", "_prepare_pages", "vae.prepare_pages"),
         ):
             owner = getattr(modules.get(module), cls, None)
             if owner is not None and method in vars(owner):
@@ -935,8 +1149,16 @@ class ComfyLifecycleHooks:
             return wrapped
 
         self._replace(modules.get("comfy.file_weights"), "weight_reader", reader_factory, "weights.reader")
+        for name, cls, method, label in (
+            ("comfy.weight_adapter.bypass", "LowRank", "add_", "low_rank"),
+            ("comfy.weight_adapter.lora", "LoRAAdapter", "h", "lora"),
+            ("comfy.weight_adapter.lokr", "LoKrAdapter", "h", "lokr"),
+        ):
+            owner = getattr(modules.get(name), cls, None)
+            if owner is not None and method in vars(owner):
+                self._replace(owner, method, _adapter_calls(label), f"{cls}.{method}")
         kitchen = modules.get("comfy_kitchen")
-        block = getattr(modules.get("comfy.ldm.minimax.model"), "DiTBlock", None)
+        minimax = modules.get("comfy.ldm.minimax.model")
         self._replace(kitchen, "sol_attn_chunked", _component("sparse"), "sol_attn_chunked")
         self._replace(
             modules.get("comfy_kitchen.backends.cuda"),
@@ -945,7 +1167,13 @@ class ComfyLifecycleHooks:
             "spark.key_order",
         )
         self._replace(modules.get("comfy.ops"), "linear_input_act", _component("fc2", 1), "ops.linear_input_act")
-        self._replace(block, "_fused_mlp_residual", _component("mlp"), "DiTBlock._fused_mlp_residual")
+        self._replace(
+            getattr(minimax, "DiTBlock", None),
+            "_fused_mlp_residual",
+            _component("mlp"),
+            "DiTBlock._fused_mlp_residual",
+        )
+        self._replace(getattr(minimax, "MLP", None), "forward", _component("mlp_forward"), "MLP.forward")
 
     def _install_execution(self, execution: Any) -> None:
         trace = self.trace
@@ -1001,7 +1229,7 @@ class ComfyLifecycleHooks:
                         f"flow.{kind}",
                         "flow_metrics",
                         _scalar_fields(fields),
-                        memory=stage_end,
+                        memory=stage_end or kind == "model_call",
                         reset_peaks=stage_end,
                     )
                 return original(self_, kind, **fields)
@@ -1012,6 +1240,9 @@ class ComfyLifecycleHooks:
 
     def flush(self, prompt_id: Any = None) -> Path | None:
         try:
+            self._collect()
+            with self._pending_lock:
+                self._pending.clear()
             snapshot = self.trace.snapshot(prompt_id=prompt_id, reset=True)
             path = write_trace_json(snapshot, self._output_directory())
         except Exception as exc:
@@ -1063,6 +1294,7 @@ def install_from_environment(environ: dict[str, str] | None = None) -> ComfyLife
     if interval_ms > 0:
         try:
             reader = NvmlReader(_env_int(environ, ENV_NVML_INDEX, 0))
+            trace.nvml_reader = reader
             trace.nvml = NvmlSampler(reader.read, interval_ms / 1000.0, trace.now)
             trace.nvml.start()
             trace.nvml_status = f"sampling_every_{interval_ms}ms"
@@ -1073,8 +1305,8 @@ def install_from_environment(environ: dict[str, str] | None = None) -> ComfyLife
         installed = hooks.install()
     except Exception as exc:  # tracing must never prevent node registration
         hooks.uninstall()
-        if trace.nvml is not None:
-            trace.nvml.stop()
+        if trace.nvml is not None and trace.nvml.stop():
+            trace.nvml_reader.close()
         _log.warning("[H3 lifecycle trace] disabled after install failure: %s", exc)
         return None
     _ACTIVE = hooks
