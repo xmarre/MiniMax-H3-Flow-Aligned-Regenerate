@@ -130,6 +130,41 @@ def _preprocess_chain(previous, *, native_attention=False, seen=None):
     return tuple(transforms), provider
 
 
+def _block_modulation(cached, video_start, previous, original, producer, metrics):
+    """Reuse Core's scalar runs only across direct sparse patches in this forward."""
+    segments = cached["mod_segments"]
+    # Core normally re-reads both mask vectors on the host after each
+    # replacement, because replacements may edit them. Its sparse block
+    # patch changes only attention. Respect Core's allocation-graph gate.
+    split = None
+    if (
+        producer is not None
+        and is_core_sparse_callable(previous, "make_h3_block_patch.<locals>.block_patch")
+        and inspect.isfunction(original)
+        and original.__module__ == "comfy.ldm.minimax.model"
+        and original.__qualname__ == "MiniMaxH3Model._run_blocks.<locals>.block_wrap"
+        and "_uniform_segments" in original.__code__.co_names
+        and "split_replaced" in original.__code__.co_freevars
+    ):
+        index = original.__code__.co_freevars.index("split_replaced")
+        if original.__closure__[index].cell_contents is True:
+            split = original.__globals__.get("_uniform_segments")
+
+    if callable(split):
+        if "scalar_runs" not in cached:
+            runs = split(segments)
+            # Highly fragmented masks can leave per-token tensors in the
+            # result. Never share those tensors with another replacement.
+            cached["scalar_runs"] = tuple(runs) if all(type(row) is int for _, _, row in runs) else None
+        if cached["scalar_runs"] is not None:
+            metrics.increment("partitioned_scalar_modulation_blocks")
+            return list(cached["scalar_runs"])
+    else:
+        # A foreign patch may edit an audio row through the original view.
+        cached.pop("scalar_runs", None)
+    return [(start, stop, row.clone() if start == video_start else row) for start, stop, row in segments]
+
+
 def _equal_grid_producer_allowed(runtime, plan) -> bool:
     """Whether a full-sequence backend computes this stage without a partition mask.
 
@@ -1431,6 +1466,7 @@ def partitioned_diffusion_wrapper(
             # Core builds this table once per forward. Validate its protected
             # prefix once, rather than reading a CUDA scalar at every block.
             if cached.get("mod_source") is not args["mod_segments"]:
+                cached.pop("scalar_runs", None)
                 cached["mod_segments"] = partitioned_mod_segments(
                     args["mod_segments"],
                     plan,
@@ -1444,12 +1480,9 @@ def partitioned_diffusion_wrapper(
                 img=img,
                 layout=partitioned_layout,
                 rope_freqs=cached["rope"],
-                # Replacement patches receive their own video index tensor,
-                # matching the previous per-block expansion's write isolation.
-                mod_segments=[
-                    (start, stop, row.clone() if start == video_start else row)
-                    for start, stop, row in cached["mod_segments"]
-                ],
+                mod_segments=_block_modulation(
+                    cached, video_start, previous, extra["original_block"], runtime.sparse_producer, metrics
+                ),
             )
             forwarded["transformer_options"] = _partitioned_transformer_options(
                 args["transformer_options"],

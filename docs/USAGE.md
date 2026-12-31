@@ -866,3 +866,7 @@ This changes attention weighting and may alter generated content. It does not
 establish that a visible boundary defect is caused by that weighting. It adds no
 model evaluations. Row anchors spanning both grids require two dense subcalls
 instead of one; their total query rows and full key domain are unchanged.
+
+### Continuation modulation
+
+When Core splits timestep labels into uniform runs and uses its direct sparse block replacement, Flow can reuse the same scalar runs across consecutive blocks in one prediction. The counter `partitioned_scalar_modulation_blocks` counts blocks receiving these runs. Unknown replacements, per-token results, allocation graphs that disable splitting and older Core versions keep the ordinary per-block path. No setting is required. Prefix attention, overlap, solver steps and forecasting eligibility are unchanged.

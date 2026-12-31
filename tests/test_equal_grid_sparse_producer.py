@@ -188,3 +188,114 @@ def test_continuation_keeps_the_producer_only_on_equal_grids(monkeypatch, spatia
     else:
         for stage in ("low", "probe"):
             assert accepted[stage] == [(True, False)] * len(accepted[stage])
+
+
+def test_direct_sparse_blocks_reuse_only_scalar_modulation(monkeypatch):
+    from h3_flow_regenerate.metrics import H3FlowMetrics
+    from h3_flow_regenerate.partitioned_transformer import _block_modulation
+
+    bsa = _bsa(monkeypatch)
+    direct = bsa.make_h3_block_patch(SimpleNamespace(attn=None), 0, _Patch())
+    producer = EqualGridSparseProducer()
+    metrics = H3FlowMetrics()
+    audio = torch.tensor([2, 5])
+    video = torch.tensor([0, 0, 3, 3])
+    cache = {"mod_segments": [(0, 2, audio), (2, 6, video)]}
+    scans = []
+
+    def split(segments):
+        scans.append(1)
+        return [(i, i + 1, int(row[i - a])) for a, b, row in segments for i in range(a, b)]
+
+    def core(split_replaced):
+        def block_wrap(args):
+            return _uniform_segments(args["mod_segments"]) if split_replaced else args["mod_segments"]  # noqa: F821
+
+        block_wrap.__module__ = "comfy.ldm.minimax.model"
+        block_wrap.__qualname__ = "MiniMaxH3Model._run_blocks.<locals>.block_wrap"
+        return block_wrap
+
+    monkeypatch.setitem(globals(), "_uniform_segments", split)
+    original = core(True)
+    for _ in range(50):
+        runs = _block_modulation(cache, 2, direct, original, producer, metrics)
+        assert [r for _, _, r in runs] == [2, 5, 0, 0, 3, 3]
+        runs.clear()
+    assert len(scans) == 1
+    assert metrics.counters["partitioned_scalar_modulation_blocks"] == 50
+
+    for patch, callback, owner in (
+        (None, original, producer),
+        (direct, core(False), producer),
+        (direct, original, None),
+    ):
+        rows = _block_modulation(cache, 2, patch, callback, owner, metrics)
+        assert "scalar_runs" not in cache
+        rows[-1][2].fill_(9)
+        assert video.tolist() == [0, 0, 3, 3]
+    audio[0] = 8
+    assert _block_modulation(cache, 2, direct, original, producer, metrics)[0][2] == 8
+    assert len(scans) == 2
+
+
+def test_core_split_runs_match_original_continuation(monkeypatch):
+    bsa = _bsa(monkeypatch)
+    from comfy.ldm.minimax import model as native
+
+    if not hasattr(native, "_uniform_segments"):
+        pytest.skip("Core does not split modulation runs")
+    import test_partitioned_target_band_e2e as fixture
+
+    from h3_flow_regenerate import partitioned_transformer as transform
+
+    monkeypatch.setattr(fixture, "TARGET_HW", (16, 16))
+    monkeypatch.setattr(fixture, "SOURCE_HW", (8, 8))
+    owner = fixture._vdn_owner
+
+    def native_owner():
+        patched = owner()
+        patched._vdn_partitioned_attention_provider_api = 1
+        return patched
+
+    monkeypatch.setattr(fixture, "_vdn_owner", native_owner)
+    wrapper = transform.partitioned_diffusion_wrapper
+    split = native._uniform_segments
+    scans = []
+
+    def counted(segments):
+        scans.extend(row.numel() for _, _, row in segments if torch.is_tensor(row) and row.ndim == 1)
+        return split(segments)
+
+    monkeypatch.setattr(native, "_uniform_segments", counted)
+
+    def sparse_wrapper(executor, x, timestep, context, transformer_options=None, **kwargs):
+        patch = _Patch()
+        blocks = {
+            ("double_block", i): bsa.make_h3_block_patch(block, i, patch)
+            for i, block in enumerate(executor.class_obj.blocks)
+        }
+        local = {**transformer_options, "patches_replace": {"dit": blocks}}
+        return wrapper(executor, x, timestep, context, local, **kwargs)
+
+    monkeypatch.setattr(transform, "partitioned_diffusion_wrapper", sparse_wrapper)
+    options = dict(
+        spatial_stage_control=fixture.PARTITIONED_SPATIAL_STAGE_UNIFORM_SOURCE,
+        extra_transformer_options={SOL_RUNTIME_KEY: None},
+        protected_audio_ticks=5,
+    )
+    optimized = fixture._harness(monkeypatch, **options)
+    assert optimized.metrics.counters["partitioned_scalar_modulation_blocks"] > 0
+    fast_scans = len(scans)
+    scans.clear()
+    modulation = transform._block_modulation
+
+    def uncached(cache, start, previous, original, producer, metrics):
+        return modulation(cache, start, previous, original, None, metrics)
+
+    monkeypatch.setattr(transform, "_block_modulation", uncached)
+    baseline = fixture._harness(monkeypatch, **options)
+    assert fast_scans < len(scans)
+    assert torch.equal(optimized.result, baseline.result)
+    for a, b in zip(optimized.calls, baseline.calls, strict=True):
+        assert torch.equal(a["sigmas"], b["sigmas"])
+        assert torch.equal(a["mask"], b["mask"])

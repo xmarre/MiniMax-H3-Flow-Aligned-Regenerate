@@ -18,6 +18,7 @@ Related Continuum Plus v3.5.0 supplies Timeline Studio v26 and independently sel
 
 - A continuation stage whose protected prefix and generated suffix use one grid needs no partition mask. With the core sparse attention node selected, such a stage now keeps that node's chunked producer, as a first chunk does. The VDN window attention and learned linear branch do not run in these calls. Mixed-grid stages, target-band stages and VDN diagnostics always use the VDN attention path.
 - The stage reports the producer route of every block to Spectrum: patch, block, row count and whether calibration statistics exist. With **continuation_forecasting** on the Native Source Continuation node, Spectrum can therefore skip steps: `off` (default) runs every step as before, `low_and_probe` allows skipping before the high refinement, `all_stages` everywhere. The first call of a stage and the change from cold to calibrated statistics are always actual calls. A stage that mixes sparse and dense blocks stays actual-only.
+- Direct equal-grid sparse blocks can reuse Core’s scalar modulation runs within one forward. This avoids repeated mask scans and host reads without changing the schedule or overlap.
 
 ---
 
